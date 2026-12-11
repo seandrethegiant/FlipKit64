@@ -6,6 +6,8 @@
 #include "SequencerPage.h"
 #include "NetBrowser.h"
 #include "PreviewStrip.h"
+#include "ScratchPanel.h"
+#include "DecksPage.h"
 
 class PadsPage;
 
@@ -78,6 +80,7 @@ private:
          start { "Start" }, end { "End" }, cutoff { "Filter" }, reso { "Reso" };
 public:
     EnvelopePanel envelope { ctx };
+    ScratchPanel scratchPanel { ctx };     // replaces the envelope on Scratch pads
 private:
     juce::ToggleButton reverseToggle { "Reverse" }, monoToggle { "Mono" },
                        stretchToggle { "Stretch" }, syncToggle { "Sync" };
@@ -124,6 +127,8 @@ public:
     void stopAllRequested() override;
    #if FLIPKIT_STEMS
     void splitStemsRequested (const SamplePtr&) override;
+    bool splitStemsThen (const SamplePtr&, std::function<void (const juce::Array<juce::File>&)>) override;
+    void runStemSplit (const SamplePtr&, std::function<void (const juce::File& folder, const juce::Array<juce::File>&)>);
    #endif
     void easyLayoutChanged (int layout) override;
     void transportButtonsChanged() override;
@@ -131,6 +136,11 @@ public:
     void midiLogChanged (bool on) override;
     void learnPadNotes (int firstPad, bool inOrder) override;
     void padNotesChanged() override;
+    void learnScratchControl (int which) override;
+    void scratchControlsChanged() override;
+    std::unique_ptr<juce::AlertWindow> scratchLearnWindow;
+    int scratchLearnSeen = 0;
+    void scratchLearnTick();
     juce::File midiLogFile() const override { return logFile; }
     void drainMidiLog();
     juce::File logFile;
@@ -202,7 +212,10 @@ private:
     PadsPage padsPage { *this };
     SamplerPage samplerPage { *this };
     SequencerPage sequencerPage { *this };
-    juce::TextButton tabButtons[3] { juce::TextButton ("PADS"), juce::TextButton ("SAMPLER"), juce::TextButton ("SEQUENCER") };
+    DecksPage decksPage { *this };
+    static constexpr int numTabs = 4;
+    juce::TextButton tabButtons[numTabs] { juce::TextButton ("PADS"), juce::TextButton ("SAMPLER"), juce::TextButton ("SEQUENCER"),
+                                           juce::TextButton ("DECKS") };
 
     // top bar
     juce::TextButton saveKitButton { "Save kit..." }, loadKitButton { "Load kit..." };

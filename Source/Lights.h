@@ -39,6 +39,12 @@ namespace Lights
         int recording = 0;
         float recLevel[PadLayout::cols] {};              // input level 0..1 per column, oldest left, newest right
         float recProgress = 0.0f;                        // 0..1 of the longest recording
+
+        // Decks tab: the top rows show the decks (left half A, right half B)
+        bool decks = false;
+        struct DeckState { bool live = false, stems = false, stemOn[6] { true, true, true, true, true, true },
+                           playing = false, sync = false, keylock = true; };
+        DeckState deck[2];
         Inputs() { std::fill (std::begin (slice), std::end (slice), -1); }
     };
 
@@ -55,6 +61,7 @@ namespace Lights
         SamplerInfo() { std::fill (std::begin (slice), std::end (slice), -1); }
     };
     Frame render (const Inputs&);
+    RGB stemColour (int stem);                              // drums, bass, other, vocals, guitar, piano
     int meterRows (float level);                            // input level (linear) -> rows lit, 0..7
 
     // F0 65 (pad R G B)* F7 for the pads that differ from `last` (all pads when `full`), or empty.

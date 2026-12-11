@@ -1,0 +1,1181 @@
+#include "DecksPage.h"
+#include "ScratchPanel.h"
+#include "Lights.h"
+
+using namespace juce;
+using namespace UI;
+
+static const String trackDragPrefix = "FlipKit64Track:";
+
+static String timeText (double s)
+{
+    s = jmax (0.0, s);
+    const int m = (int) (s / 60.0);
+    return String (m) + ":" + String ((int) s % 60).paddedLeft ('0', 2);
+}
+
+// the key the deck plays in: its own key moved by the key shift
+static int playedKey (const Decks::Deck& d)
+{
+    const int k = d.trackKey.load();
+    if (k < 0) return -1;
+    return (k >= 12 ? 12 : 0) + ((k % 12 + d.key.load()) % 12 + 12) % 12;
+}
+
+// ------------------------------------------------------------------------------- library
+
+TrackLibrary::TrackLibrary (PadRomplerProcessor& p) : Thread ("FlipKit64 tracks"), proc (p)
+{
+    loadCache();
+}
+
+TrackLibrary::~TrackLibrary()
+{
+    stopThread (6000);
+}
+
+File TrackLibrary::cacheFile()
+{
+    return File::getSpecialLocation (File::userApplicationDataDirectory).getChildFile ("FlipKit64").getChildFile ("tracks.json");
+}
+
+String TrackLibrary::stamp (const File& f)
+{
+    return String (f.getSize()) + "-" + String (f.getLastModificationTime().toMilliseconds());
+}
+
+void TrackLibrary::loadCache()
+{
+    const ScopedLock sl (lock);
+    cache = JSON::parse (cacheFile());
+    if (! cache.isObject()) cache = var (new DynamicObject());
+    const File remembered (cache.getProperty ("__folder", String()).toString());
+    if (remembered.isDirectory()) folder = remembered;
+}
+
+void TrackLibrary::saveCache() const
+{
+    var copy;
+    { const ScopedLock sl (lock); copy = JSON::toString (cache); }
+    cacheFile().getParentDirectory().createDirectory();
+    cacheFile().replaceWithText (copy.toString());
+}
+
+bool TrackLibrary::cached (const File& f, Decks::Analysis& out, double& seconds, bool* gridLocked) const
+{
+    const ScopedLock sl (lock);
+    auto* o = cache.getDynamicObject();
+    if (o == nullptr) return false;
+    const var e = o->getProperty (f.getFullPathName());
+    if (! e.isObject() || e.getProperty ("stamp", String()).toString() != stamp (f)) return false;
+    out.bpm = e.getProperty ("bpm", 0.0);
+    out.beatOffset = e.getProperty ("offset", 0.0);
+    out.key = e.getProperty ("key", -1);
+    seconds = e.getProperty ("seconds", 0.0);
+    if (gridLocked != nullptr) *gridLocked = e.getProperty ("locked", false);
+    return true;
+}
+
+void TrackLibrary::remember (const File& f, const Decks::Analysis& a, double seconds, bool gridLocked)
+{
+    auto* e = new DynamicObject();
+    e->setProperty ("stamp", stamp (f));
+    e->setProperty ("bpm", a.bpm);
+    e->setProperty ("offset", a.beatOffset);
+    e->setProperty ("key", a.key);
+    e->setProperty ("seconds", seconds);
+    if (gridLocked) e->setProperty ("locked", true);
+    const ScopedLock sl (lock);
+    if (auto* o = cache.getDynamicObject())
+    {
+        const var old = o->getProperty (f.getFullPathName());
+        if (old.hasProperty ("stems")) e->setProperty ("stems", old.getProperty ("stems", var()));
+        o->setProperty (f.getFullPathName(), var (e));
+    }
+}
+
+void TrackLibrary::rememberStems (const File& track, const Array<File>& stems)
+{
+    const ScopedLock sl (lock);
+    auto* o = cache.getDynamicObject();
+    if (o == nullptr) return;
+    var e = o->getProperty (track.getFullPathName());
+    if (! e.isObject()) { e = var (new DynamicObject()); o->setProperty (track.getFullPathName(), e); }
+    Array<var> paths;
+    for (auto& f : stems) paths.add (f.getFullPathName());
+    e.getDynamicObject()->setProperty ("stems", paths);
+}
+
+Array<File> TrackLibrary::stemsFor (const File& track) const
+{
+    const ScopedLock sl (lock);
+    Array<File> out;
+    auto* o = cache.getDynamicObject();
+    if (o == nullptr) return out;
+    const var e = o->getProperty (track.getFullPathName());
+    if (auto* arr = e.getProperty ("stems", var()).getArray())
+        for (auto& p : *arr) out.add (File (p.toString()));
+    if (out.size() != Decks::numStems) return {};
+    for (auto& f : out) if (! f.existsAsFile()) return {};
+    return out;
+}
+
+Decks::Analysis TrackLibrary::analyseFile (PadRomplerProcessor& p, const File& f, double& seconds, SamplePtr* keep)
+{
+    auto s = p.readTrack (f);
+    if (s == nullptr) { seconds = 0.0; return {}; }
+    seconds = s->audio.getNumSamples() / s->sampleRate;
+    const auto a = Decks::analyse (*s);
+    if (keep != nullptr) *keep = s;
+    return a;
+}
+
+void TrackLibrary::setFolder (const File& f)
+{
+    stopThread (6000);
+    folder = f;
+    {
+        const ScopedLock sl (lock);
+        if (auto* o = cache.getDynamicObject()) o->setProperty ("__folder", f.getFullPathName());
+        entries.clear();
+    }
+    saveCache();
+    done = 0; total = 0;
+    changes.fetch_add (1);
+    if (f.isDirectory()) startThread (Priority::low);
+}
+
+std::vector<TrackLibrary::Entry> TrackLibrary::snapshot() const
+{
+    const ScopedLock sl (lock);
+    return entries;
+}
+
+void TrackLibrary::run()
+{
+    auto files = folder.findChildFiles (File::findFiles, true, proc.formats.getWildcardForAllFormats());
+    files.sort();
+    std::vector<Entry> list;
+    int already = 0;
+    for (auto& f : files)
+    {
+        if (threadShouldExit()) return;
+        Entry e;
+        e.file = f;
+        e.name = f.getFileNameWithoutExtension();
+        Decks::Analysis a;
+        if (cached (f, a, e.seconds)) { e.bpm = a.bpm; e.beatOffset = a.beatOffset; e.key = a.key; e.analysed = true; ++already; }
+        list.push_back (e);
+    }
+    { const ScopedLock sl (lock); entries = list; }
+    total = (int) list.size();
+    done = already;
+    changes.fetch_add (1);
+
+    int sinceSave = 0;
+    for (size_t i = 0; i < list.size(); ++i)
+    {
+        if (threadShouldExit()) break;
+        if (list[i].analysed) continue;
+        double secs = 0.0;
+        const auto a = analyseFile (proc, list[i].file, secs);
+        {
+            const ScopedLock sl (lock);
+            if (i < entries.size() && entries[i].file == list[i].file)
+            {
+                auto& e = entries[i];
+                e.bpm = a.bpm; e.beatOffset = a.beatOffset; e.key = a.key; e.seconds = secs;
+                e.analysed = secs > 0.0; e.failed = secs <= 0.0;
+            }
+        }
+        if (secs > 0.0) remember (list[i].file, a, secs);
+        done.fetch_add (1);
+        changes.fetch_add (1);
+        if (++sinceSave >= 5) { saveCache(); sinceSave = 0; }
+    }
+    saveCache();
+}
+
+// ------------------------------------------------------------------------------- one deck
+
+DeckView::DeckView (DecksPage& p, EditorContext& c, int i)
+    : page (p), ctx (c), proc (c.getProc()), index (i), deck (c.getProc().decks.deck[i])
+{
+    for (auto* comp : std::initializer_list<Component*> { &overview, &zoom, &platter, &title, &info, &keyLabel, &pitch, &gridLabel })
+        addAndMakeVisible (comp);
+    addAndMakeVisible (stemsLabel);
+    styleLabel (stemsLabel, 10.5f);
+    stemsLabel.setText ("STEMS", dontSendNotification);
+    stemsLabel.setFont (Font (10.5f, Font::bold));
+    static const char* const stemNames[Decks::numStems] = { "Drums", "Bass", "Other", "Vocals", "Guitar", "Piano" };
+    for (int s = 0; s < Decks::numStems; ++s)
+    {
+        auto& b = stemButtons[s];
+        b.setButtonText (stemNames[s]);
+        styleButton (b);
+        const auto c = Lights::stemColour (s);
+        b.setColour (TextButton::buttonOnColourId, Colour (uint8 (c.r * 2), uint8 (c.g * 2), uint8 (c.b * 2)).withMultipliedBrightness (0.8f));
+        b.setTooltip ("Mute or bring back the " + String (stemNames[s]).toLowerCase() + " (TempoPAD: the top rows on the Decks tab)");
+        b.onClick = [this, s] { page.focusDeck (index); deck.stemOn[s] = ! deck.stemOn[s].load(); stemsChanged(); };
+        addAndMakeVisible (b);
+    }
+    styleButton (splitButton);
+    addAndMakeVisible (splitButton);
+    splitButton.setTooltip ("Split this track into drums, bass, vocals, guitar, piano and the rest, so you can mute them (takes a few minutes; remembered with the track)");
+    splitButton.onClick = [this] { page.focusDeck (index); page.splitStems (index); };
+    styleLabel (gridLabel, 10.5f);
+    gridLabel.setText ("GRID", dontSendNotification);
+    gridLabel.setFont (Font (10.5f, Font::bold));
+    title.setFont (Font (14.0f, Font::bold));
+    title.setColour (Label::textColourId, text);
+    title.setMinimumHorizontalScale (0.7f);
+    styleLabel (info, 11.5f);
+    info.setMinimumHorizontalScale (0.6f);
+    styleLabel (keyLabel, 12.0f, text);
+    keyLabel.setJustificationType (Justification::centred);
+    keyLabel.setTooltip ("Key shift (keylock on): move this track's key to fit the other one");
+
+    for (auto* b : { &cueButton, &playButton, &syncButton, &keylockButton, &tapButton, &doubleButton, &halfButton,
+                     &keyDown, &keyUp, &loadButton, &beatOneButton, &slideEarlier, &slideLater, &squeeze, &widen,
+                     &lockButton, &jumpBack, &jumpForward, &jumpSizeButton })
+    {
+        styleButton (*b);
+        addAndMakeVisible (b);
+    }
+    beatOneButton.setTooltip ("Make the grid line nearest the playhead beat 1 of a bar (Shift: exactly where the playhead is). "
+                              "Synced decks line their bars up from it");
+    slideEarlier.setTooltip ("Slide the whole grid earlier by 5 ms (Shift: 1 ms), until the lines sit on the kicks");
+    slideLater.setTooltip ("Slide the whole grid later by 5 ms (Shift: 1 ms)");
+    squeeze.setTooltip ("Grid lines closer together: tempo -0.01 BPM (Shift: -0.1). For a grid that drifts later in the song");
+    widen.setTooltip ("Grid lines further apart: tempo +0.01 BPM (Shift: +0.1)");
+    lockButton.setTooltip ("Lock the grid once it's right, so it can't be changed by accident (remembered with the track)");
+    jumpBack.setTooltip ("Jump back by this many beats, staying on the beat");
+    jumpForward.setTooltip ("Jump forward by this many beats, staying on the beat");
+    jumpSizeButton.setTooltip ("How many beats a jump is: 1, 2, 4, 8, 16 or 32");
+    auto shift = [] { return ModifierKeys::currentModifiers.isShiftDown(); };
+    beatOneButton.onClick = [this, shift] { setBeatOne (! shift()); };
+    slideEarlier.onClick = [this, shift] { slideGrid (shift() ? -0.001 : -0.005); };
+    slideLater.onClick = [this, shift] { slideGrid (shift() ? 0.001 : 0.005); };
+    squeeze.onClick = [this, shift] { stretchGrid (shift() ? -0.1 : -0.01); };
+    widen.onClick = [this, shift] { stretchGrid (shift() ? 0.1 : 0.01); };
+    lockButton.onClick = [this] { deck.gridLocked = ! deck.gridLocked.load(); refreshButtons(); gridEdited(); };
+    jumpBack.onClick = [this] { beatJump (-jumpBeats); };
+    jumpForward.onClick = [this] { beatJump (jumpBeats); };
+    jumpSizeButton.onClick = [this]
+    {
+        static const int sizes[] = { 1, 2, 4, 8, 16, 32 };
+        int i = 0; while (i < 5 && sizes[i] != jumpBeats) ++i;
+        jumpBeats = sizes[(i + 1) % 6];
+        jumpSizeButton.setButtonText (String (jumpBeats));
+    };
+    cueButton.setTooltip ("Playing: back to the cue point and stop. Stopped: set the cue point here");
+    playButton.setTooltip ("Start or stop the record (it spins up and brakes like a turntable)");
+    syncButton.setTooltip ("Follow the master tempo and keep the beats in time with it");
+    keylockButton.setTooltip ("Keep the key when the tempo changes (off: faster is higher, like vinyl)");
+    tapButton.setTooltip ("Tap along with the beat (while it plays) to set the track's tempo and where its beats fall");
+    doubleButton.setTooltip ("The tempo is half what it should be: double it");
+    halfButton.setTooltip ("The tempo is double what it should be: halve it");
+    loadButton.setTooltip ("Load a track (or drag one here from the samples list or the track finder)");
+
+    cueButton.onClick = [this]
+    {
+        page.focusDeck (index);
+        if (deck.playing.load()) { deck.playing = false; deck.seekReq = deck.cue.load(); }
+        else setCue();
+        repaint();
+    };
+    playButton.onClick = [this] { page.focusDeck (index); deck.playing = ! deck.playing.load(); refreshButtons(); };
+    syncButton.onClick = [this]
+    {
+        if (deck.bpm.load() < 20.0 && ! deck.sync.load()) { say ("No tempo for this track yet: play it and TAP along"); return; }
+        deck.sync = ! deck.sync.load(); refreshButtons();
+    };
+    keylockButton.onClick = [this] { deck.keylock = ! deck.keylock.load(); refreshButtons(); };
+    tapButton.onClick = [this] { doTap(); };
+    doubleButton.onClick = [this]
+    {
+        if (deck.gridLocked.load()) { say ("The grid is locked"); return; }
+        if (deck.bpm.load() >= 20.0) { deck.bpm = jmin (300.0, deck.bpm.load() * 2.0); gridEdited(); }
+    };
+    halfButton.onClick = [this]
+    {
+        if (deck.gridLocked.load()) { say ("The grid is locked"); return; }
+        if (deck.bpm.load() >= 40.0) { deck.bpm = deck.bpm.load() * 0.5; gridEdited(); }
+    };
+    keyDown.onClick = [this] { deck.key = jmax (-6, deck.key.load() - 1); refreshButtons(); };
+    keyUp.onClick = [this] { deck.key = jmin (6, deck.key.load() + 1); refreshButtons(); };
+    loadButton.onClick = [this]
+    {
+        page.focusDeck (index);
+        auto fc = std::make_shared<FileChooser> ("Load a track to deck " + String::charToString ((juce_wchar) ('A' + index)),
+                                                 page.getLibrary().getFolder(), proc.formats.getWildcardForAllFormats());
+        fc->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                         [this, fc, safe = Component::SafePointer<DeckView> (this)] (const FileChooser& c)
+        {
+            if (safe != nullptr && c.getResult().existsAsFile()) page.loadTrack (index, c.getResult());
+        });
+    };
+
+    pitch.setSliderStyle (Slider::LinearVertical);
+    pitch.setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
+    pitch.setRange (-16.0, 16.0, 0.01);
+    pitch.setValue (deck.pitch.load() * 100.0, dontSendNotification);
+    pitch.setDoubleClickReturnValue (true, 0.0);
+    pitch.setColour (Slider::trackColourId, line);
+    pitch.setColour (Slider::thumbColourId, accent);
+    pitch.setTooltip ("Tempo (+/-16 %), when Sync is off. Double-click: back to 0");
+    pitch.onValueChange = [this] { deck.pitch = (float) (pitch.getValue() / 100.0); };
+
+    addMouseListener (this, true);                      // a click anywhere on the deck gives it the focus
+    trackChanged();
+    refreshButtons();
+}
+
+Colour DeckView::deckColour() const
+{
+    return index == 0 ? zoneCyan : zoneYellow;
+}
+
+void DeckView::mouseDown (const MouseEvent&)
+{
+    page.focusDeck (index);
+}
+
+void DeckView::stemsChanged()
+{
+    const bool has = deck.stems() != nullptr;
+    for (int s = 0; s < Decks::numStems; ++s)
+    {
+        stemButtons[s].setEnabled (has);
+        stemButtons[s].setToggleState (has && deck.stemOn[s].load(), dontSendNotification);
+        stemButtons[s].setVisible (has);
+    }
+    splitButton.setVisible (! has);
+    splitButton.setEnabled (! splitting && deck.track() != nullptr);
+    splitButton.setButtonText (splitting ? "Splitting..." : "Split stems");
+}
+
+void DeckView::refreshButtons()
+{
+    playButton.setToggleState (deck.playing.load(), dontSendNotification);
+    syncButton.setToggleState (deck.sync.load(), dontSendNotification);
+    keylockButton.setToggleState (deck.keylock.load(), dontSendNotification);
+    pitch.setEnabled (! deck.sync.load());
+    const bool locked = deck.gridLocked.load();
+    lockButton.setToggleState (locked, dontSendNotification);
+    for (auto* b : { &beatOneButton, &slideEarlier, &slideLater, &squeeze, &widen, &tapButton, &doubleButton, &halfButton })
+        b->setEnabled (! locked);
+    const int shift = deck.key.load();
+    const int k = deck.trackKey.load();
+    keyLabel.setText ((k >= 0 ? Decks::keyName (k, shift) + "  " + Decks::camelot (k, shift) : String ("Key ?"))
+                      + (shift != 0 ? "  (" + String (shift > 0 ? "+" : "") + String (shift) + ")" : String()), dontSendNotification);
+}
+
+void DeckView::trackChanged()
+{
+    peaks.clear();
+    trackSeconds = 0.0;
+    taps.reset();
+    if (auto t = deck.track())
+    {
+        const auto& a = t->audio;
+        srcRate = t->sampleRate;
+        trackSeconds = a.getNumSamples() / srcRate;
+        const int blocks = a.getNumSamples() / peakBlock;
+        peaks.resize ((size_t) blocks);
+        const float* l = a.getReadPointer (0);
+        const float* r = a.getReadPointer (1);
+        for (int b = 0; b < blocks; ++b)
+        {
+            float mx = 0.0f;
+            for (int i = b * peakBlock; i < (b + 1) * peakBlock; ++i) mx = jmax (mx, std::abs (l[i]), std::abs (r[i]));
+            peaks[(size_t) b] = mx;
+        }
+        title.setText (t->file.getFileNameWithoutExtension(), dontSendNotification);
+    }
+    else title.setText (loading ? "Loading..." : "Deck " + String::charToString ((juce_wchar) ('A' + index)) + ": drop a track here",
+                        dontSendNotification);
+    pitch.setValue (deck.pitch.load() * 100.0, dontSendNotification);
+    refreshButtons();
+    stemsChanged();
+    repaint();
+}
+
+String DeckView::infoText() const
+{
+    if (deck.track() == nullptr) return {};
+    const double tb = deck.bpm.load(), now = deck.tempoNow.load();
+    String s = tb >= 20.0 ? String (now > 0.0 ? now : tb, 1) + " BPM" + (std::abs (now - tb) > 0.05 && now > 0.0 ? "  (track " + String (tb, 2) + ")" : String())
+                          : String ("Tempo ?  (play it and TAP along)");
+    return "Bar " + Decks::Grid::barBeat (deck.posSec.load(), tb, deck.beatOffset.load()) + "    " + s
+           + "    " + timeText (deck.posSec.load()) + " / " + timeText (trackSeconds);
+}
+
+double DeckView::snapped (double t) const
+{
+    return proc.decks.quantize.load() ? Decks::Grid::nearestBeat (t, deck.bpm.load(), deck.beatOffset.load()) : t;
+}
+
+void DeckView::setCue()
+{
+    deck.cue = jlimit (0.0, trackSeconds, snapped (deck.posSec.load()));
+    deck.seekReq = deck.cue.load();                    // stopped on the cue
+}
+
+bool DeckView::setBeatOne (bool snap)
+{
+    page.focusDeck (index);
+    if (deck.track() == nullptr) return false;
+    if (deck.gridLocked.load()) { say ("The grid is locked"); return false; }
+    deck.beatOffset = Decks::Grid::downbeatAt (deck.posSec.load(), deck.bpm.load(), deck.beatOffset.load(), snap);
+    gridEdited();
+    say ("Beat 1 set: the bars count from here");
+    return true;
+}
+
+bool DeckView::slideGrid (double seconds)
+{
+    page.focusDeck (index);
+    const double bpm = deck.bpm.load();
+    if (deck.track() == nullptr || bpm < 20.0) return false;
+    if (deck.gridLocked.load()) { say ("The grid is locked"); return false; }
+    const double bar = Decks::Grid::beatLen (bpm) * Decks::Grid::beatsPerBar;
+    double off = deck.beatOffset.load() + seconds;
+    off -= std::floor (off / bar) * bar;
+    deck.beatOffset = off;
+    gridEdited();
+    return true;
+}
+
+bool DeckView::stretchGrid (double change)
+{
+    page.focusDeck (index);
+    const double bpm = deck.bpm.load();
+    if (deck.track() == nullptr || bpm < 20.0) return false;
+    if (deck.gridLocked.load()) { say ("The grid is locked"); return false; }
+    const double nb = jlimit (40.0, 300.0, std::round ((bpm + change) * 100.0) / 100.0);
+    deck.beatOffset = Decks::Grid::stretchAround (deck.posSec.load(), bpm, deck.beatOffset.load(), nb);
+    deck.bpm = nb;
+    gridEdited();
+    say ("Tempo " + String (nb, 2) + " BPM");
+    return true;
+}
+
+void DeckView::beatJump (int beats)
+{
+    page.focusDeck (index);
+    const double bpm = deck.bpm.load();
+    if (deck.track() == nullptr) return;
+    if (bpm < 20.0) { say ("Beat jump needs a tempo: TAP along first"); return; }
+    // whole beats: the same place in the beat, so a synced deck stays in time
+    deck.seekReq = jlimit (0.0, trackSeconds, deck.posSec.load() + beats * Decks::Grid::beatLen (bpm));
+}
+
+void DeckView::gridEdited()
+{
+    page.saveGrid (index);
+    repaint();
+}
+
+void DeckView::say (const String& message)
+{
+    info.setText (message, dontSendNotification);
+    infoHold = Time::getMillisecondCounter() + 3000;
+}
+
+void DeckView::tick()
+{
+    if (playButton.getToggleState() != deck.playing.load() || syncButton.getToggleState() != deck.sync.load()
+        || keylockButton.getToggleState() != deck.keylock.load()) refreshButtons();
+    for (int s = 0; s < Decks::numStems; ++s)
+        if (stemButtons[s].getToggleState() != (deck.stems() != nullptr && deck.stemOn[s].load())) { stemsChanged(); break; }
+    if (Time::getMillisecondCounter() > infoHold) info.setText (infoText(), dontSendNotification);
+    if (deck.live.load()) { overview.repaint(); zoom.repaint(); platter.repaint(); }
+    repaint (getLocalBounds().removeFromBottom (4));
+}
+
+void DeckView::doTap()
+{
+    page.focusDeck (index);
+    if (deck.gridLocked.load()) { say ("The grid is locked"); return; }
+    if (! deck.playing.load() || deck.track() == nullptr)
+    {
+        say ("Play the track, then tap along with the beat");
+        return;
+    }
+    // tap against the track's own time: right whatever speed it plays at
+    if (taps.tap (deck.posSec.load()))
+    {
+        const double b = taps.bpm();
+        if (b >= 40.0 && b <= 250.0)
+        {
+            deck.bpm = std::round (b * 100.0) / 100.0;
+            deck.beatOffset = taps.beatPhase();
+            gridEdited();
+        }
+        say ("Tapped: " + String (deck.bpm.load(), 2) + " BPM  (" + String ((int) taps.taps.size()) + " taps)");
+    }
+    else say ("Tap " + String ((int) taps.taps.size()) + "... keep going");
+}
+
+void DeckView::filesDropped (const StringArray& files, int, int)
+{
+    dragOver = false;
+    if (! files.isEmpty()) page.loadTrack (index, File (files[0]));
+}
+
+void DeckView::itemDropped (const SourceDetails& d)
+{
+    dragOver = false;
+    const auto desc = d.description.toString();
+    if (desc.startsWith (trackDragPrefix)) { page.loadTrack (index, File (desc.fromFirstOccurrenceOf (trackDragPrefix, false, false))); return; }
+    for (auto& f : ctx.browserItems())
+        if (f.existsAsFile()) { page.loadTrack (index, f); return; }
+}
+
+void DeckView::paint (Graphics& g)
+{
+    auto r = getLocalBounds().toFloat();
+    g.setColour (panel);
+    g.fillRoundedRectangle (r, 8.0f);
+    const bool focused = page.focusedDeck() == index;
+    g.setColour (focused ? deckColour() : line);
+    g.drawRoundedRectangle (r.reduced (0.5f), 8.0f, focused ? 2.0f : 1.0f);
+    // letter
+    g.setColour (deckColour());
+    g.setFont (Font (22.0f, Font::bold));
+    g.drawText (String::charToString ((juce_wchar) ('A' + index)), getLocalBounds().reduced (10, 6).removeFromTop (24).removeFromLeft (20),
+                Justification::centredLeft);
+    // in time with the master: a short bar, centre = on the beat
+    if (deck.sync.load() && deck.playing.load())
+    {
+        auto bar = getLocalBounds().reduced (12, 0).removeFromBottom (4).toFloat();
+        g.setColour (line);
+        g.fillRect (bar);
+        const float ph = deck.phase.load();
+        const float x = bar.getCentreX() + ph * bar.getWidth();
+        g.setColour (std::abs (ph) < 0.03f ? Colours::limegreen : Colours::orange);
+        g.fillRect (Rectangle<float> (jmin (x, bar.getCentreX()), bar.getY(), std::abs (x - bar.getCentreX()) + 2.0f, bar.getHeight()));
+    }
+}
+
+void DeckView::resized()
+{
+    auto r = getLocalBounds().reduced (10, 8);
+    auto top = r.removeFromTop (24);
+    loadButton.setBounds (top.removeFromRight (70));
+    top.removeFromLeft (24);
+    title.setBounds (top);
+    info.setBounds (r.removeFromTop (18));
+    r.removeFromTop (4);
+    overview.setBounds (r.removeFromTop (40));
+    r.removeFromTop (4);
+    zoom.setBounds (r.removeFromTop (72));
+    r.removeFromTop (6);
+    {
+        auto g = r.removeFromTop (24);
+        gridLabel.setBounds (g.removeFromLeft (34));
+        beatOneButton.setBounds (g.removeFromLeft (54)); g.removeFromLeft (4);
+        slideEarlier.setBounds (g.removeFromLeft (24)); slideLater.setBounds (g.removeFromLeft (24)); g.removeFromLeft (4);
+        squeeze.setBounds (g.removeFromLeft (24)); widen.setBounds (g.removeFromLeft (24)); g.removeFromLeft (4);
+        lockButton.setBounds (g.removeFromLeft (46));
+        jumpForward.setBounds (g.removeFromRight (30));
+        jumpSizeButton.setBounds (g.removeFromRight (30));
+        jumpBack.setBounds (g.removeFromRight (30));
+    }
+    r.removeFromTop (4);
+    {
+        auto st = r.removeFromTop (24);
+        stemsLabel.setBounds (st.removeFromLeft (40));
+        splitButton.setBounds (st.withWidth (110));        // in place of the stem buttons until there are stems
+        const int w = st.getWidth() / Decks::numStems;
+        static const int order[Decks::numStems] = { 0, 1, 3, 2, 4, 5 };   // drums bass vocals other guitar piano (as on the pads)
+        for (int i = 0; i < Decks::numStems; ++i) stemButtons[order[i]].setBounds (st.removeFromLeft (w).reduced (1, 0));
+    }
+    r.removeFromTop (8);
+    r.removeFromBottom (6);
+
+    pitch.setBounds (r.removeFromRight (26));
+    r.removeFromRight (6);
+    const int side = jmin (r.getHeight(), (int) (r.getWidth() * 0.5));
+    platter.setBounds (r.removeFromLeft (side).withSizeKeepingCentre (side, side));
+    r.removeFromLeft (8);
+    const int rowH = jmin (44, (r.getHeight() - 12) / 4);
+    auto row = [&] { auto x = r.removeFromTop (rowH); r.removeFromTop (4); return x; };
+    auto r1 = row();
+    cueButton.setBounds (r1.removeFromLeft (r1.getWidth() / 2 - 2)); r1.removeFromLeft (4); playButton.setBounds (r1);
+    auto r2 = row();
+    syncButton.setBounds (r2.removeFromLeft (r2.getWidth() / 2 - 2)); r2.removeFromLeft (4); keylockButton.setBounds (r2);
+    auto r3 = row();
+    const int w3 = (r3.getWidth() - 8) / 3;
+    tapButton.setBounds (r3.removeFromLeft (w3)); r3.removeFromLeft (4);
+    halfButton.setBounds (r3.removeFromLeft (w3)); r3.removeFromLeft (4);
+    doubleButton.setBounds (r3);
+    auto r4 = row();
+    keyDown.setBounds (r4.removeFromLeft (28));
+    keyUp.setBounds (r4.removeFromRight (28));
+    keyLabel.setBounds (r4);
+}
+
+// ---- waveform: the whole track, or a close-up round the playhead with the beat grid
+
+void DeckView::Wave::paint (Graphics& g)
+{
+    const auto r = getLocalBounds().toFloat();
+    g.setColour (well());
+    g.fillRoundedRectangle (r, 4.0f);
+    auto& d = view.deck;
+    if (view.peaks.empty() || view.trackSeconds <= 0.0) return;
+    const double pos = d.posSec.load();
+    const double span = zoomed ? 6.0 : view.trackSeconds;
+    const double t0 = zoomed ? pos - span * 0.5 : 0.0;
+    const float w = r.getWidth(), mid = r.getCentreY(), h = r.getHeight() * 0.46f;
+    const double blocksPerSec = view.srcRate / peakBlock;
+    const Colour col = view.deckColour();
+
+    // beat grid (close-up)
+    const double bpm = d.bpm.load();
+    if (zoomed && bpm >= 20.0)
+    {
+        const double beat = 60.0 / bpm, off = d.beatOffset.load();
+        for (double k = std::ceil ((t0 - off) / beat); ; k += 1.0)
+        {
+            const double t = off + k * beat;
+            if (t > t0 + span) break;
+            const float x = (float) ((t - t0) / span * w);
+            const bool bar = (((long long) k % 4) + 4) % 4 == 0;
+            g.setColour (text.withAlpha (bar ? 0.45f : 0.13f));
+            g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
+            if (bar && k >= 0.0)
+            {
+                g.setColour (text.withAlpha (0.75f));
+                g.setFont (Font (10.0f, Font::bold));
+                g.drawText (String ((long long) (k / 4) + 1), (int) x + 2, (int) r.getY(), 30, 11, Justification::centredLeft);
+            }
+        }
+    }
+    for (int x = 0; x < (int) w; ++x)
+    {
+        const double ta = t0 + span * x / w, tb = t0 + span * (x + 1) / w;
+        const int ba = (int) (ta * blocksPerSec), bb = jmax (ba + 1, (int) (tb * blocksPerSec));
+        float mx = 0.0f;
+        for (int b = jmax (0, ba); b < jmin (bb, (int) view.peaks.size()); ++b) mx = jmax (mx, view.peaks[(size_t) b]);
+        if (mx <= 0.0f) continue;
+        g.setColour (! zoomed && ta < pos ? col.withAlpha (0.45f) : col.withAlpha (0.9f));
+        g.drawVerticalLine (x, mid - mx * h, mid + mx * h);
+    }
+    // cue marker and playhead
+    const double cue = d.cue.load();
+    if (cue >= t0 && cue <= t0 + span)
+    {
+        const float x = (float) ((cue - t0) / span * w);
+        Path tri; tri.addTriangle (x - 5.0f, r.getY(), x + 5.0f, r.getY(), x, r.getY() + 7.0f);
+        g.setColour (Colours::orange);
+        g.fillPath (tri);
+    }
+    const float px = zoomed ? w * 0.5f : (float) (pos / span * w);
+    g.setColour (Colours::white);
+    g.fillRect (px - 1.0f, r.getY(), 2.0f, r.getHeight());
+}
+
+void DeckView::Wave::mouseDown (const MouseEvent& e)
+{
+    if (view.trackSeconds <= 0.0) return;
+    if (! zoomed)
+    {
+        view.deck.seekReq = jlimit (0.0, view.trackSeconds, view.snapped (e.position.x / (double) getWidth() * view.trackSeconds));
+        return;
+    }
+    dragLast = e.position.x;                            // close-up: grab the record by its waveform
+    view.deck.hand = true;
+}
+
+void DeckView::Wave::mouseDrag (const MouseEvent& e)
+{
+    if (view.trackSeconds <= 0.0) return;
+    if (! zoomed) { mouseDown (e); return; }
+    const double dx = e.position.x - dragLast;
+    dragLast = e.position.x;
+    view.deck.move (-dx / getWidth() * 6.0);            // pull the waveform left = the record moves on
+}
+
+void DeckView::Wave::mouseUp (const MouseEvent&)
+{
+    if (zoomed) view.deck.hand = false;
+}
+
+// ---- the platter
+
+void DeckView::Platter::paint (Graphics& g)
+{
+    auto& d = view.deck;
+    const double pos = d.posSec.load();
+    const float angle = (float) (pos / Scratch::secondsPerTurn * MathConstants<double>::twoPi);
+    const float progress = view.trackSeconds > 0.0 ? (float) jlimit (0.0, 1.0, pos / view.trackSeconds) : 0.0f;
+    ScratchPanel::drawRecord (g, getLocalBounds().toFloat().reduced (2.0f), angle, view.deckColour(), progress);
+}
+
+void DeckView::Platter::mouseDown (const MouseEvent& e)
+{
+    const auto c = getLocalBounds().toFloat().getCentre();
+    if (c.getDistanceFrom (e.position) > getWidth() * 0.5f || view.deck.track() == nullptr) return;
+    const auto dl = e.position - c;
+    lastAngle = std::atan2 (dl.y, dl.x);
+    dragging = true;
+    view.deck.hand = true;
+}
+
+void DeckView::Platter::mouseDrag (const MouseEvent& e)
+{
+    if (! dragging) return;
+    const auto dl = e.position - getLocalBounds().toFloat().getCentre();
+    if (dl.getDistanceFromOrigin() < 8.0f) return;
+    const double a = std::atan2 (dl.y, dl.x);
+    double delta = a - lastAngle;
+    if (delta > MathConstants<double>::pi) delta -= MathConstants<double>::twoPi;
+    if (delta < -MathConstants<double>::pi) delta += MathConstants<double>::twoPi;
+    lastAngle = a;
+    view.deck.move (delta / MathConstants<double>::twoPi * Scratch::secondsPerTurn);
+}
+
+void DeckView::Platter::mouseUp (const MouseEvent&)
+{
+    if (! dragging) return;
+    dragging = false;
+    view.deck.hand = false;
+}
+
+// ------------------------------------------------------------------------------- page
+
+DecksPage::DecksPage (EditorContext& c) : ctx (c), proc (c.getProc())
+{
+    for (int i = 0; i < Decks::numDecks; ++i)
+    {
+        deckViews[i] = std::make_unique<DeckView> (*this, ctx, i);
+        addAndMakeVisible (*deckViews[i]);
+
+        auto& v = volume[i];
+        v.setSliderStyle (Slider::LinearVertical);
+        v.setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
+        v.setRange (0.0, 1.0, 0.001);
+        v.setValue (proc.decks.deck[i].volume.load(), dontSendNotification);
+        v.setColour (Slider::trackColourId, i == 0 ? zoneCyan : zoneYellow);
+        v.onValueChange = [this, i] { proc.decks.deck[i].volume = (float) volume[i].getValue(); };
+        addAndMakeVisible (v);
+
+        auto& f = filter[i];
+        f.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
+        f.setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
+        f.setRange (-1.0, 1.0, 0.001);
+        f.setValue (proc.decks.deck[i].filter.load(), dontSendNotification);
+        f.setDoubleClickReturnValue (true, 0.0);
+        f.setColour (Slider::rotarySliderFillColourId, i == 0 ? zoneCyan : zoneYellow);
+        f.setTooltip ("Filter: left takes the highs away, right takes the lows away. Double-click: off");
+        f.onValueChange = [this, i] { proc.decks.deck[i].filter = (float) filter[i].getValue(); };
+        addAndMakeVisible (f);
+    }
+    crossfader.setSliderStyle (Slider::LinearHorizontal);
+    crossfader.setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
+    crossfader.setRange (0.0, 1.0, 0.001);
+    crossfader.setValue (proc.decks.crossfader.load(), dontSendNotification);
+    crossfader.setDoubleClickReturnValue (true, 0.5);
+    crossfader.setColour (Slider::thumbColourId, Colours::white);
+    crossfader.setTooltip ("Crossfader: A on the left, B on the right. Double-click: middle");
+    crossfader.onValueChange = [this] { proc.decks.crossfader = (float) crossfader.getValue(); };
+    addAndMakeVisible (crossfader);
+
+    for (auto* b : { &curveButton, &masterTap, &masterDown, &masterUp, &folderButton, &fitsAButton, &fitsBButton, &toA, &toB, &quantizeButton })
+    {
+        styleButton (*b);
+        addAndMakeVisible (b);
+    }
+    curveButton.setTooltip ("Crossfader curve. Smooth: for blending. Scratch: a sharp cut at the ends, for cutting");
+    curveButton.onClick = [this]
+    {
+        proc.decks.scratchCurve = ! proc.decks.scratchCurve.load();
+        curveButton.setButtonText (proc.decks.scratchCurve.load() ? "Scratch" : "Smooth");
+    };
+    curveButton.setButtonText (proc.decks.scratchCurve.load() ? "Scratch" : "Smooth");   // as saved
+    quantizeButton.setTooltip ("Cues and clicks on the waveform land on the beat grid");
+    quantizeButton.setToggleState (proc.decks.quantize.load(), dontSendNotification);
+    quantizeButton.onClick = [this] { proc.decks.quantize = ! proc.decks.quantize.load(); quantizeButton.setToggleState (proc.decks.quantize.load(), dontSendNotification); };
+    masterTap.setTooltip ("Tap the master tempo (the decks' and the sequencer's)");
+    masterTap.onClick = [this]
+    {
+        if (masterTaps.tap (Time::getMillisecondCounterHiRes() * 0.001))
+            proc.internalBpm = jlimit (40.0, 250.0, std::round (masterTaps.bpm() * 10.0) / 10.0);
+    };
+    masterDown.onClick = [this] { proc.internalBpm = jmax (40.0, std::round (proc.internalBpm.load()) - 1.0); };
+    masterUp.onClick = [this] { proc.internalBpm = jmin (250.0, std::round (proc.internalBpm.load()) + 1.0); };
+    styleLabel (masterLabel, 15.0f, text);
+    masterLabel.setJustificationType (Justification::centred);
+    masterLabel.setFont (Font (15.0f, Font::bold));
+    styleLabel (mixLabel, 10.5f);
+    mixLabel.setJustificationType (Justification::centred);
+    mixLabel.setText ("A                    B", dontSendNotification);
+    addAndMakeVisible (masterLabel);
+    addAndMakeVisible (mixLabel);
+
+    // finder
+    folderButton.setTooltip ("Pick the folder of songs to look through (its subfolders too)");
+    folderButton.onClick = [this]
+    {
+        chooser = std::make_unique<FileChooser> ("Folder of songs", library.getFolder().isDirectory() ? library.getFolder()
+                                                                                                     : File::getSpecialLocation (File::userMusicDirectory));
+        chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectDirectories,
+                              [this] (const FileChooser& fc) { if (fc.getResult().isDirectory()) setLibraryFolder (fc.getResult()); });
+    };
+    fitsAButton.setTooltip ("Only tracks that mix with deck A: a tempo within 6 % (or half / double) and a key that fits");
+    fitsBButton.setTooltip ("Only tracks that mix with deck B: a tempo within 6 % (or half / double) and a key that fits");
+    fitsAButton.onClick = [this] { setFits (fits == fitsA ? fitsOff : fitsA); };
+    fitsBButton.onClick = [this] { setFits (fits == fitsB ? fitsOff : fitsB); };
+    toA.onClick = [this] { if (const int r = table.getSelectedRow(); isPositiveAndBelow (r, (int) shown.size())) loadTrack (0, shown[(size_t) r].file); };
+    toB.onClick = [this] { if (const int r = table.getSelectedRow(); isPositiveAndBelow (r, (int) shown.size())) loadTrack (1, shown[(size_t) r].file); };
+    search.setTextToShowWhenEmpty ("Search tracks", muted);
+    search.setColour (TextEditor::backgroundColourId, well());
+    search.setColour (TextEditor::textColourId, text);
+    search.setColour (TextEditor::outlineColourId, line);
+    search.onTextChange = [this] { refreshList(); };
+    addAndMakeVisible (search);
+    styleLabel (status, 11.0f);
+    addAndMakeVisible (status);
+
+    auto& hd = table.getHeader();
+    hd.addColumn ("Track", 1, 300, 80, -1, TableHeaderComponent::defaultFlags);
+    hd.addColumn ("BPM", 2, 64, 40, 100, TableHeaderComponent::defaultFlags);
+    hd.addColumn ("Key", 3, 84, 40, 140, TableHeaderComponent::defaultFlags);
+    hd.addColumn ("Time", 4, 56, 40, 100, TableHeaderComponent::defaultFlags);
+    hd.addColumn ("Mixes with", 5, 84, 40, 140, TableHeaderComponent::defaultFlags);
+    hd.setStretchToFitActive (true);
+    hd.setColour (TableHeaderComponent::backgroundColourId, panel.brighter (0.05f));
+    hd.setColour (TableHeaderComponent::textColourId, text);
+    table.setColour (ListBox::backgroundColourId, well());
+    table.setRowHeight (22);
+    table.setMultipleSelectionEnabled (false);
+    addAndMakeVisible (table);
+
+    if (library.getFolder().isDirectory()) library.setFolder (library.getFolder());   // look for anything new
+    refreshList();
+}
+
+DecksPage::~DecksPage()
+{
+    proc.decks.focus = -1;
+    proc.decksView = false;
+    loader.removeAllJobs (true, 20000);
+}
+
+void DecksPage::visibilityChanged()
+{
+    proc.decksView = isVisible();
+    if (isVisible()) { proc.decks.focus = focus; startTimerHz (30); }
+    else { proc.decks.focus = -1; stopTimer(); for (auto& d : proc.decks.deck) d.hand = false; }
+}
+
+void DecksPage::focusDeck (int d)
+{
+    if (focus == d) return;
+    focus = d;
+    if (isVisible()) proc.decks.focus = d;
+    for (auto& v : deckViews) v->repaint();
+}
+
+void DecksPage::saveGrid (int d)
+{
+    auto& dk = proc.decks.deck[d];
+    auto t = dk.track();
+    if (t == nullptr) return;
+    Decks::Analysis a;
+    a.bpm = dk.bpm.load(); a.beatOffset = dk.beatOffset.load(); a.key = dk.trackKey.load();
+    library.remember (t->file, a, t->audio.getNumSamples() / t->sampleRate, dk.gridLocked.load());
+}
+
+void DecksPage::splitStems (int d)
+{
+    auto t = proc.decks.deck[d].track();
+    if (t == nullptr) return;
+    auto& v = *deckViews[d];
+    SafePointer<DecksPage> safe (this);
+    const File trackFile = t->file;
+    const bool started = ctx.splitStemsThen (t, [safe, d, trackFile] (const Array<File>& stems)
+    {
+        if (safe == nullptr) return;
+        safe->deckViews[d]->splitting = false;
+        safe->library.rememberStems (trackFile, stems);
+        safe->library.changes.fetch_add (1);
+        safe->loadStems (d, stems);
+        safe->deckViews[d]->stemsChanged();
+    });
+    if (! started) { v.say ("Splitting stems needs the Windows version of FlipKit64"); return; }
+    v.splitting = true;
+    v.stemsChanged();
+}
+
+void DecksPage::loadStems (int d, const Array<File>& files)
+{
+    if (files.size() != Decks::numStems) return;
+    auto t = proc.decks.deck[d].track();
+    if (t == nullptr) return;
+    const File trackFile = t->file;
+    loader.addJob ([this, d, files, trackFile, safe = Component::SafePointer<DecksPage> (this)]
+    {
+        auto set = std::make_shared<Decks::StemSet>();
+        for (int s = 0; s < Decks::numStems; ++s)
+            if ((set->stem[s] = proc.readTrack (files[s])) == nullptr) return;
+        MessageManager::callAsync ([safe, d, set, trackFile]
+        {
+            if (safe == nullptr) return;
+            auto& dk = safe->proc.decks.deck[d];
+            if (dk.track() == nullptr || dk.track()->file != trackFile) return;   // another track went on meanwhile
+            for (auto& on : dk.stemOn) on = true;
+            dk.setStems (set);
+            safe->deckViews[d]->stemsChanged();
+        });
+    });
+}
+
+void DecksPage::setLibraryFolder (const File& f)
+{
+    library.setFolder (f);
+    refreshList();
+}
+
+void DecksPage::setFits (int which)
+{
+    fits = which;
+    fitsAButton.setToggleState (fits == fitsA, dontSendNotification);
+    fitsBButton.setToggleState (fits == fitsB, dontSendNotification);
+    refreshList();
+}
+
+void DecksPage::loadTrack (int d, const File& file)
+{
+    if (! isPositiveAndBelow (d, Decks::numDecks) || ! file.existsAsFile()) return;
+    auto& view = *deckViews[d];
+    view.loading = true;
+    view.title.setText ("Loading " + file.getFileNameWithoutExtension() + "...", dontSendNotification);
+    focusDeck (d);
+    loader.addJob ([this, d, file, safe = Component::SafePointer<DecksPage> (this)]
+    {
+        auto s = proc.readTrack (file);
+        Decks::Analysis a;
+        double secs = 0.0;
+        bool locked = false;
+        if (s != nullptr && ! library.cached (file, a, secs, &locked))
+        {
+            a = Decks::analyse (*s);
+            library.remember (file, a, s->audio.getNumSamples() / s->sampleRate);
+        }
+        MessageManager::callAsync ([safe, d, s, a, file, locked]
+        {
+            if (safe == nullptr) return;
+            auto& v = *safe->deckViews[d];
+            v.loading = false;
+            if (s == nullptr) { v.title.setText ("Couldn't read " + file.getFileName(), dontSendNotification); return; }
+            auto& dk = safe->proc.decks.deck[d];
+            dk.bpm = a.bpm;
+            dk.beatOffset = a.beatOffset;
+            dk.trackKey = a.key;
+            dk.gridLocked = locked;
+            dk.key = 0;
+            dk.cue = 0.0;
+            dk.setTrack (s);
+            v.trackChanged();
+            safe->refreshList();
+            if (auto stems = safe->library.stemsFor (file); ! stems.isEmpty()) safe->loadStems (d, stems);   // split before: back they come
+        });
+    });
+}
+
+bool DecksPage::fitsDeck (const TrackLibrary::Entry& e, int d) const
+{
+    const auto& dk = proc.decks.deck[d];
+    if (dk.track() == nullptr) return false;
+    const double t = dk.tempoNow.load() > 0.0 ? dk.tempoNow.load() : dk.bpm.load();
+    const int k = playedKey (dk);
+    const bool tempoOk = t < 20.0 || Decks::tempoFits (e.bpm, t);
+    const bool keyOk = k < 0 || Decks::keysFit (e.key, k);
+    return tempoOk && keyOk && (t >= 20.0 || k >= 0);
+}
+
+void DecksPage::refreshList()
+{
+    auto all = library.snapshot();
+    const auto q = search.getText().trim();
+    shown.clear();
+    for (auto& e : all)
+    {
+        if (q.isNotEmpty() && ! e.name.containsIgnoreCase (q)) continue;
+        if (fits == fitsA && ! fitsDeck (e, 0)) continue;
+        if (fits == fitsB && ! fitsDeck (e, 1)) continue;
+        shown.push_back (e);
+    }
+    const int col = sortCol;
+    const bool fwd = sortForwards;
+    std::stable_sort (shown.begin(), shown.end(), [col, fwd] (const TrackLibrary::Entry& a, const TrackLibrary::Entry& b)
+    {
+        auto lt = [&] (const TrackLibrary::Entry& x, const TrackLibrary::Entry& y)
+        {
+            switch (col)
+            {
+                case 2: return x.bpm < y.bpm;
+                case 3: { const int cx = Decks::camelotNumber (x.key) * 2 + (x.key >= 12 ? 0 : 1),
+                                    cy = Decks::camelotNumber (y.key) * 2 + (y.key >= 12 ? 0 : 1); return cx < cy; }
+                case 4: return x.seconds < y.seconds;
+                default: return x.name.compareNatural (y.name) < 0;
+            }
+        };
+        return fwd ? lt (a, b) : lt (b, a);
+    });
+    table.updateContent();
+    table.repaint();
+}
+
+void DecksPage::sortOrderChanged (int col, bool forwards)
+{
+    sortCol = col; sortForwards = forwards;
+    refreshList();
+}
+
+void DecksPage::cellDoubleClicked (int row, int, const MouseEvent&)
+{
+    if (isPositiveAndBelow (row, (int) shown.size())) loadTrack (focus, shown[(size_t) row].file);
+}
+
+var DecksPage::getDragSourceDescription (const SparseSet<int>& rows)
+{
+    if (rows.isEmpty() || ! isPositiveAndBelow (rows[0], (int) shown.size())) return {};
+    return trackDragPrefix + shown[(size_t) rows[0]].file.getFullPathName();
+}
+
+void DecksPage::paintRowBackground (Graphics& g, int row, int w, int h, bool selected)
+{
+    if (selected) { g.fillAll (accent.withAlpha (0.35f)); return; }
+    if (row % 2) g.fillAll (Colours::white.withAlpha (0.03f));
+    ignoreUnused (w, h);
+}
+
+void DecksPage::paintCell (Graphics& g, int row, int col, int w, int h, bool)
+{
+    if (! isPositiveAndBelow (row, (int) shown.size())) return;
+    const auto& e = shown[(size_t) row];
+    String s;
+    Colour c = text;
+    switch (col)
+    {
+        case 1: s = e.name; break;
+        case 2: s = e.analysed ? (e.bpm >= 20.0 ? String (e.bpm, 1) : String ("?")) : String ("..."); break;
+        case 3: s = e.analysed ? (e.key >= 0 ? Decks::camelot (e.key) + "  " + Decks::keyName (e.key) : String ("?")) : String ("..."); break;
+        case 4: s = e.seconds > 0.0 ? timeText (e.seconds) : String(); break;
+        case 5:
+        {
+            const bool a = fitsDeck (e, 0), b = fitsDeck (e, 1);
+            s = String (a ? "A " : "") + (b ? "B" : "");
+            c = Colours::limegreen;
+            break;
+        }
+        default: break;
+    }
+    if (e.failed) c = muted;
+    g.setColour (c);
+    g.setFont (Font (12.5f, col == 5 ? Font::bold : Font::plain));
+    g.drawText (s, 6, 0, w - 8, h, col == 1 ? Justification::centredLeft : Justification::centred, true);
+}
+
+void DecksPage::timerCallback()
+{
+    for (auto& v : deckViews) v->tick();
+    // master tempo: LUNA's when it plays, otherwise FlipKit's own
+    const bool host = proc.hostPlaying.load();
+    masterLabel.setText (String (host ? proc.hostBpm.load() : proc.internalBpm.load(), 1) + " BPM" + (host ? "  (LUNA)" : ""),
+                         dontSendNotification);
+    masterDown.setEnabled (! host); masterUp.setEnabled (! host); masterTap.setEnabled (! host);
+    // finder
+    if (const int ch = library.changes.load(); ch != seenChanges) { seenChanges = ch; refreshList(); }
+    const int done = library.progressDone(), total = library.progressTotal();
+    const String folderName = library.getFolder().isDirectory() ? library.getFolder().getFileName() : String ("no folder yet");
+    status.setText (library.busy() && total > 0 && done < total ? "Working out tempo and key: " + String (done) + " of " + String (total)
+                    : folderName + ": " + String ((int) shown.size()) + (fits != fitsOff || search.getText().isNotEmpty() ? " matching" : "") + " tracks",
+                    dontSendNotification);
+    repaint (mixerArea);
+}
+
+void DecksPage::paint (Graphics& g)
+{
+    g.setColour (panel);
+    g.fillRoundedRectangle (mixerArea.toFloat(), 8.0f);
+    g.fillRoundedRectangle (finderArea.toFloat(), 8.0f);
+    g.setColour (muted);
+    g.setFont (Font (11.0f, Font::bold));
+    g.drawText ("MASTER", mixerArea.reduced (8, 6).removeFromTop (14), Justification::centred);
+    g.drawText ("TRACKS", finderArea.reduced (12, 8).removeFromTop (14), Justification::centredLeft);
+    // level meters beside the volume faders
+    for (int i = 0; i < Decks::numDecks; ++i)
+    {
+        const auto vb = volume[i].getBounds().toFloat();
+        const auto m = Rectangle<float> (i == 0 ? vb.getX() - 7.0f : vb.getRight() + 2.0f, vb.getY() + 6.0f, 5.0f, vb.getHeight() - 12.0f);
+        g.setColour (well());
+        g.fillRect (m);
+        const float lv = jlimit (0.0f, 1.0f, proc.decks.deck[i].level.load());
+        g.setColour (lv > 0.95f ? Colours::red : (i == 0 ? zoneCyan : zoneYellow));
+        g.fillRect (m.withTop (m.getBottom() - m.getHeight() * lv));
+    }
+    g.setColour (muted);
+    g.setFont (Font (10.5f));
+    for (int i = 0; i < Decks::numDecks; ++i)
+        g.drawText (String ("FILTER ") + String::charToString ((juce_wchar) ('A' + i)), filter[i].getBounds().translated (0, filter[i].getHeight() - 2).withHeight (14),
+                    Justification::centred);
+}
+
+void DecksPage::resized()
+{
+    auto r = getLocalBounds();
+    auto top = r.removeFromTop (jmin (450, (int) (r.getHeight() * 0.63)));
+    r.removeFromTop (10);
+    finderArea = r;
+    const int mixW = 150;
+    const int deckW = (top.getWidth() - mixW - 20) / 2;
+    deckViews[0]->setBounds (top.removeFromLeft (deckW));
+    top.removeFromLeft (10);
+    mixerArea = top.removeFromLeft (mixW);
+    top.removeFromLeft (10);
+    deckViews[1]->setBounds (top);
+
+    auto m = mixerArea.reduced (10, 8);
+    m.removeFromTop (16);
+    masterLabel.setBounds (m.removeFromTop (22));
+    auto mt = m.removeFromTop (24);
+    masterDown.setBounds (mt.removeFromLeft (28));
+    masterUp.setBounds (mt.removeFromRight (28));
+    mt.reduce (4, 0);
+    masterTap.setBounds (mt);
+    m.removeFromTop (10);
+    auto fl = m.removeFromTop (56);
+    filter[0].setBounds (fl.removeFromLeft (fl.getWidth() / 2).withSizeKeepingCentre (44, 44).withY (fl.getY()));
+    filter[1].setBounds (fl.withSizeKeepingCentre (44, 44).withY (fl.getY()));
+    m.removeFromTop (8);
+    auto bottom = m.removeFromBottom (24);
+    quantizeButton.setBounds (bottom.removeFromRight (bottom.getWidth() / 2 + 6).reduced (2, 0));
+    curveButton.setBounds (bottom.reduced (2, 0));
+    m.removeFromBottom (4);
+    mixLabel.setBounds (m.removeFromBottom (14));
+    crossfader.setBounds (m.removeFromBottom (28));
+    m.removeFromBottom (6);
+    const int half = m.getWidth() / 2;
+    volume[0].setBounds (m.withWidth (half).withSizeKeepingCentre (30, m.getHeight()).translated (6, 0));
+    volume[1].setBounds (m.withTrimmedLeft (half).withSizeKeepingCentre (30, m.getHeight()).translated (-6, 0));
+
+    auto f = finderArea.reduced (10, 8);
+    auto head = f.removeFromTop (26);
+    head.removeFromLeft (58);
+    folderButton.setBounds (head.removeFromLeft (80)); head.removeFromLeft (8);
+    toB.setBounds (head.removeFromRight (84)); head.removeFromRight (4);
+    toA.setBounds (head.removeFromRight (84)); head.removeFromRight (10);
+    fitsBButton.setBounds (head.removeFromRight (64)); head.removeFromRight (4);
+    fitsAButton.setBounds (head.removeFromRight (64)); head.removeFromRight (10);
+    search.setBounds (head.removeFromRight (jmin (180, head.getWidth() / 2)));
+    head.removeFromRight (8);
+    status.setBounds (head);
+    f.removeFromTop (6);
+    table.setBounds (f);
+}

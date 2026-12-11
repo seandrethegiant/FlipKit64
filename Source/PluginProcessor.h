@@ -3,6 +3,7 @@
 #include "TimeStretch.h"
 #include "ExternalMidi.h"
 #include "Song.h"
+#include "Decks.h"
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -37,7 +38,27 @@ using SamplePtr = std::shared_ptr<const SampleData>;
 enum class LayerMode { RoundRobin = 0, Velocity, Random };
 // One-shot: plays to the end. Hold: plays while the pad is held (one step from the sequencer).
 // Toggle: one press starts it, the next press stops it.
-enum class PlayMode { OneShot = 0, Hold, Toggle };
+// Scratch: the pad is a record on a turntable. A hit plays it from the start (the cue); the platter
+// (on screen, or a learned knob / strip / jog wheel) moves it by hand, forwards and backwards, and Cut mutes it.
+enum class PlayMode { OneShot = 0, Hold, Toggle, Scratch };
+
+// Turntable feel for Scratch pads.
+namespace Scratch
+{
+    constexpr double secondsPerTurn = 1.8;      // a 33 1/3 rpm record: one turn of the platter is 1.8 s of audio
+    constexpr double handSmoothMs = 6.0;        // the hand's movement is smoothed twice by this (platter weight)
+    constexpr double motorMs = 25.0;            // let go: the slipmat drags the record back up to speed this quickly
+    constexpr double midiLetGoMs = 250.0;       // a knob or strip that stops moving for this long counts as let go
+    constexpr double idleStopSec = 1.5;         // a record parked at its end with nobody touching it stops
+    constexpr double midiSpan = 0.9;            // seconds of audio across a whole knob / strip (half a turn)
+    constexpr double tickSeconds = secondsPerTurn / 128.0;   // a jog wheel or endless encoder click
+    // Learned controls: (type << 16) | (channel << 8) | number, 0 = none.
+    enum PlatterType { platterCC = 1, platterRelative = 4, platterBend = 5, platterRelative64 = 6 };
+    enum CutType { cutCC = 1, cutNote = 2 };
+    inline int code (int type, int channel, int number) { return (type << 16) | (channel << 8) | number; }
+    // A crossfader-style curve: shut at the bottom, fully open a little way up.
+    inline float faderGain (int value) { return juce::jlimit (0.0f, 1.0f, (float) (value - 3) / 10.0f); }
+}
 
 // Immutable snapshot of a pad. The editor builds a new one and swaps it in; the audio thread
 // only ever reads snapshots, so no locks are needed while playing.
@@ -385,6 +406,38 @@ public:
     std::atomic<int> lastMidiCode { 0 };         // the last CC / note received (shown while teaching)
     void transportAction (int button, bool hostIsPlaying);
 
+    // ---- Scratch: Scratch pads are records. One "deck" at a time: the Scratch pad hit last, or selected.
+    // The editor's platter and Cut button, and learned MIDI controls, all move the deck's record.
+    std::atomic<int> scratchDeck { -1 };         // pad the platter moves (-1 = none yet)
+    void scratchMove (double seconds);           // editor: the platter turned by this much audio (+ = forwards)
+    std::atomic<bool> scratchHand { false };     // editor: the mouse is holding the platter
+    std::atomic<bool> scratchCutButton { false };// editor: Cut held (sound muted)
+    std::atomic<int> scratchPlatterMsg { 0 };    // learned platter control (Scratch::code), 0 = none
+    std::atomic<int> scratchCutMsg { 0 };        // learned cut control (fader CC or a pad/button note)
+    std::atomic<float> scratchSensitivity { 1.0f };   // how far the record moves for a learned control
+    enum ScratchLearn { learnNone = 0, learnPlatter, learnPlatterJog, learnCut };
+    std::atomic<int> scratchLearn { learnNone }; // next CC / pitch bend / note becomes this control
+    std::atomic<int> scratchLearned { 0 };       // bumped each time one is taught
+    // Read by the editor (platter drawing): where the deck's record is.
+    std::atomic<bool> scratchLive { false };     // the deck has a record playing or held
+    std::atomic<double> scratchPosSec { 0.0 };   // seconds from the cue (region start), in play direction
+    std::atomic<double> scratchLenSec { 0.0 };   // length of the region, seconds
+    std::atomic<float> scratchCutLevel { 1.0f }; // 0 = muted by Cut
+
+    // ---- Decks: two whole tracks with a crossfader (the Decks tab). When a deck has the focus,
+    // the learned platter and Cut move that deck instead of the Scratch pad.
+    Decks::Engine decks;
+    // The Decks tab is showing: the TempoPAD's top three rows drive the decks (left half A, right half B):
+    //   row 1  drums  bass   vocals        other
+    //   row 2  guitar piano  instrumental  acapella
+    //   row 3  play   cue    sync          keylock
+    // The rows below still play the pads.
+    std::atomic<bool> decksView { false };
+    static constexpr int deckPadRows = 3;
+    bool deckPad (int pad);                               // a pad press on the Decks tab: true = it was a deck control
+    bool loadDeck (int deck, const juce::File& file);     // message thread: reads the whole file (not cached)
+    SamplePtr readTrack (const juce::File& file);         // any thread: decode a whole track
+
     // Troubleshooting log (TempoPAD... > Write a MIDI log): incoming MIDI and how long each sound lasts.
     struct LogEvent
     {
@@ -550,6 +603,15 @@ private:
         juce::int64 gateLeft = 0;              // >0 counts down to the note-off, -1 = held, 0 = none
         double baseStep = 1.0, stepTarget = 1.0;
         float glideCoef = 0.0f;
+        // Scratch pads: the record. Without a hand on it the motor turns it at `motor` (source samples per
+        // output sample); a hand drags it towards `target`, smoothed twice (h1, h2) so it feels heavy.
+        bool scratch = false, hand = false;
+        double rate = 0.0, motor = 1.0;
+        double target = 0.0, targetInc = 0.0, h1 = 0.0, h2 = 0.0;
+        int targetLeft = 0;                    // samples left to glide the target over (spreads a block's move)
+        double idle = 0.0;                     // seconds parked at an end with no hand on it
+        float cutAmp = 1.0f;
+        float dcX[2] {}, dcY[2] {};            // DC blocker: a stopped record is silent, not a held level
         // time stretch (slot < 0 = ordinary tape-style playback)
         TimeStretch::Cursor stretch;
         float stretchManual = 1.0f, stretchSrcBpm = 0.0f;   // stretchSrcBpm > 0 = follows the host tempo
@@ -563,6 +625,21 @@ private:
     };
     static constexpr int maxVoices = 128;
     Voice voices[maxVoices];
+
+    // Scratch (audio thread)
+    std::atomic<double> scratchUiMove { 0.0 };   // editor's platter movement since the last block, seconds
+    double scratchMidiMove = 0.0;                // learned platter movement this block, seconds
+    double deckMidiMove = 0.0; bool deckMidiHand = false;   // ...handed to the focused deck instead
+    juce::int64 scratchMidiHandUntil = 0;        // sampleClock: a learned platter counts as held until then
+    int scratchLastAbs = -1;                     // last absolute value (CC 0..127, bend 0..16383), -1 = none yet
+    bool scratchCutNote = false;                 // learned cut note held
+    float scratchFader = 1.0f;                   // learned cut fader
+    float scratchCutTarget = 1.0f;               // this block's cut (all Scratch voices)
+    float scratchCutCoef = 0.0f, scratchHandCoef = 0.0f, scratchMotorCoef = 0.0f, scratchDcR = 0.999f;
+    bool scratchMidi (const juce::MidiMessage&, int pos);   // true = the message was a scratch control
+    void scratchBlock (int numSamples);          // before rendering: hand, moves and cut for the deck
+    Voice* deckVoice();
+    void renderScratch (Voice&, float* L, float* R, int count);
     double hostRate = 44100.0;
     double blockBpm = 120.0;                 // tempo for this block (audio thread), drives synced stretch
     TimeStretch::Pool stretchPool;           // prepared in prepareToPlay

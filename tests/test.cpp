@@ -12,6 +12,7 @@ using namespace juce;
 
 static int fails = 0;
 static void check (bool ok, const char* what) { std::printf ("%s %s\n", ok ? "PASS" : "FAIL", what); if (! ok) ++fails; }
+static void check (bool ok, const juce::String& what) { check (ok, what.toRawUTF8()); }
 
 struct FakePlayHead : AudioPlayHead
 {
@@ -1625,6 +1626,747 @@ int main (int, char** argv)
                && r.keysTracks[1].midiChannel.load() == 0, "state keeps each Keys track's MIDI out channel");
         q.newKit();
         check (q.keysTracks[2].midiChannel.load() == 0 && ! q.keysTracks[2].midiSound.load(), "New kit: MIDI out back to off");
+    }
+    {   // ---------------- scratch: a pad as a record on a turntable
+        PadRomplerProcessor q; q.prepareToPlay (SR, BS);
+        const int S = padOfNote (36);
+        q.assignRegion (S, makeTone (3.0, 220.0f), 0, 1, "record");
+        q.updatePad (S, [] (PadState& s) { s.play = PlayMode::Scratch; });
+
+        // render `blocks` blocks, calling `before` ahead of each; returns rms and the zero-crossing frequency
+        struct Res { float rms; double freq; };
+        auto spin = [&] (int blocks, std::function<void (MidiBuffer&)> before = nullptr) -> Res
+        {
+            AudioBuffer<float> b (2, BS); MidiBuffer m;
+            double sum = 0; long n = 0, zc = 0, first = -1, last = -1; float prev = 0;
+            for (int i = 0; i < blocks; ++i)
+            {
+                m.clear(); if (before) before (m);
+                q.processBlock (b, m);
+                for (int s = 0; s < BS; ++s, ++n)
+                {
+                    const float x = b.getSample (0, s); sum += x * x;
+                    if (prev < 0 && x >= 0) { if (first < 0) first = n; last = n; ++zc; }
+                    prev = x;
+                }
+            }
+            return { (float) std::sqrt (sum / jmax (1L, n)), zc > 1 ? (zc - 1) * SR / (double) (last - first) : 0.0 };
+        };
+        auto near = [] (double f, double want) { return std::abs (f - want) < want * 0.06; };
+        const double blockSec = BS / SR;
+
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::noteOn (1, 36, 1.0f), 0); });
+        const auto played = spin (150);
+        check (played.rms > 0.1f && near (played.freq, 220.0), "scratch: a hit plays the record at normal speed");
+        check (q.scratchDeck.load() == S && q.scratchLive.load(), "scratch: the pad hit becomes the deck");
+
+        q.scratchHand = true;
+        spin (80);
+        const auto held = spin (100);
+        check (held.rms < 0.005f, "scratch: a hand holding the record still = silence (no hum, no held level)");
+
+        const double before = q.scratchPosSec.load();
+        const auto fwd = spin (200, [&] (MidiBuffer&) { q.scratchMove (2.0 * blockSec); });   // pushed at twice the speed
+        check (near (fwd.freq, 440.0), "scratch: pushing the record at 2x plays an octave up");
+        check (q.scratchPosSec.load() > before + 0.5, "scratch: pushing moves the record forwards");
+
+        const double mid = q.scratchPosSec.load();
+        const auto back = spin (200, [&] (MidiBuffer&) { q.scratchMove (-blockSec); });       // pulled back at normal speed
+        check (near (back.freq, 220.0) && q.scratchPosSec.load() < mid - 0.2, "scratch: pulling back plays it backwards at the hand's speed");
+
+        q.scratchHand = false;
+        spin (60);
+        const double t0 = q.scratchPosSec.load();
+        const auto rel = spin (150);
+        check (near (rel.freq, 220.0) && q.scratchPosSec.load() > t0 + 0.15, "scratch: letting go, the motor plays it on at normal speed");
+
+        q.scratchCutButton = true;
+        spin (4);
+        const auto cut = spin (50);
+        q.scratchCutButton = false;
+        spin (4);
+        const auto open = spin (50);
+        check (cut.rms < 0.001f && open.rms > 0.1f, "scratch: Cut mutes it, letting go of Cut brings it back");
+
+        q.stopAllSounds(); spin (40);
+        check (! q.scratchLive.load(), "scratch: Stop sounds takes the record off");
+        q.scratchHand = true;
+        spin (2);
+        check (q.scratchLive.load() && q.scratchPosSec.load() < 0.01, "scratch: grabbing the platter with nothing playing puts the record on at its cue");
+        const auto fromCue = spin (100, [&] (MidiBuffer&) { q.scratchMove (blockSec); });
+        check (fromCue.rms > 0.1f, "scratch: ...and moving it from there makes sound");
+        q.scratchHand = false;
+
+        // learned MIDI: a CC as the platter, a note as Cut
+        const auto hitsBefore = q.hitCounter[S].load();
+        q.scratchLearn = PadRomplerProcessor::learnPlatter;
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::controllerEvent (1, 1, 10), 0); });
+        check (q.scratchPlatterMsg.load() == Scratch::code (Scratch::platterCC, 1, 1), "scratch: learn a CC as the platter");
+        q.scratchLearn = PadRomplerProcessor::learnCut;
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::noteOn (1, 40, 1.0f), 0); });
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::noteOff (1, 40), 0); });
+        check (q.scratchCutMsg.load() == Scratch::code (Scratch::cutNote, 1, 40), "scratch: learn a pad note as Cut");
+
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::noteOn (1, 36, 1.0f), 0); });
+        spin (10);
+        int cc = 10;
+        spin (2, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::controllerEvent (1, 1, cc), 0); });   // first touch: grab
+        const double c0 = q.scratchPosSec.load();
+        spin (60, [&] (MidiBuffer& m) { if (cc < 90) { cc += 2; m.addEvent (MidiMessage::controllerEvent (1, 1, cc), 0); } });
+        const double moved = q.scratchPosSec.load() - c0;
+        const double wantMove = 80.0 / 127.0 * Scratch::midiSpan;
+        check (std::abs (moved - wantMove) < 0.06, "scratch: a learned knob moves the record by how far it turns");
+        const double c1 = q.scratchPosSec.load();
+        spin (10, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::controllerEvent (1, 1, 10), 0); });   // a jump (finger moved): no move
+        check (std::abs (q.scratchPosSec.load() - c1) < 0.02, "scratch: a jump on a strip re-grabs instead of flinging the record");
+        spin ((int) (0.4 * SR / BS));
+        const double c2 = q.scratchPosSec.load();
+        spin (100);
+        check (q.scratchPosSec.load() > c2 + 0.1, "scratch: a knob that stops moving lets go, and the record plays on");
+
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::noteOn (1, 40, 1.0f), 0); });
+        spin (4);
+        const auto noteCut = spin (40);
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::noteOff (1, 40), 0); });
+        spin (4);
+        const auto noteOpen = spin (40);
+        check (noteCut.rms < 0.001f && noteOpen.rms > 0.1f, "scratch: holding the learned Cut pad mutes it");
+        check (q.hitCounter[padOfNote (40)].load() == 0 && q.hitCounter[S].load() == hitsBefore + 1,
+               "scratch: the Cut pad doesn't also play its pad");
+
+        q.scratchCutMsg = Scratch::code (Scratch::cutCC, 0, 8);           // a fader on CC 8, any channel
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::controllerEvent (2, 8, 0), 0); });
+        spin (4);
+        const auto faderShut = spin (30);
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::controllerEvent (2, 8, 127), 0); });
+        spin (4);
+        const auto faderOpen = spin (30);
+        check (faderShut.rms < 0.001f && faderOpen.rms > 0.1f, "scratch: a learned fader cuts at the bottom");
+
+        q.scratchLearn = PadRomplerProcessor::learnPlatterJog;            // a jog wheel: steps around 64
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::controllerEvent (1, 20, 65), 0); });
+        check (q.scratchPlatterMsg.load() == Scratch::code (Scratch::platterRelative64, 1, 20), "scratch: learn a jog wheel (relative steps)");
+        q.scratchHand = false;
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::noteOn (1, 36, 1.0f), 0); });
+        spin ((int) (1.2 * SR / BS));                                      // let it play a while first
+        spin (2, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::controllerEvent (1, 20, 64), 0); });   // touch it: the record stops
+        spin (20, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::controllerEvent (1, 20, 64), 0); });
+        const double j0 = q.scratchPosSec.load();
+        spin (20, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::controllerEvent (1, 20, 62), 0); });   // 2 clicks back each block
+        spin (20, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::controllerEvent (1, 20, 64), 0); });
+        check (std::abs (q.scratchPosSec.load() - (j0 - 40 * Scratch::tickSeconds)) < 0.05, "scratch: turning the jog wheel back pulls the record back, click for click");
+
+        // the end of the record: it parks there, then comes off
+        q.scratchPlatterMsg = 0;
+        silence (q);
+        q.updatePad (S, [] (PadState& s) { s.end = 0.05f; });              // 0.15 s
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::noteOn (1, 36, 1.0f), 0); });
+        spin ((int) (0.4 * SR / BS));
+        check (q.scratchLive.load(), "scratch: past its end the record waits (so you can pull it back)");
+        q.scratchHand = true;
+        spin (60, [&] (MidiBuffer&) { q.scratchMove (-blockSec); });
+        const auto pulled = spin (40, [&] (MidiBuffer&) { q.scratchMove (-blockSec); });
+        check (pulled.rms > 0.1f, "scratch: pulling back from the end plays it again");
+        q.scratchHand = false;
+        spin ((int) (2.5 * SR / BS));
+        check (! q.scratchLive.load(), "scratch: left at its end, the record comes off after a moment");
+
+        // reversed pads scratch the other way through the file
+        q.updatePad (S, [] (PadState& s) { s.end = 1.0f; s.reverse = true; });
+        spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::noteOn (1, 36, 1.0f), 0); });
+        spin (50);
+        const double r0 = q.scratchPosSec.load();
+        spin (50);
+        check (q.scratchPosSec.load() > r0 + 0.05, "scratch: a reversed pad plays (and shows) forwards from its own cue");
+
+        // kits keep it; other play modes are unchanged
+        auto kit = q.kitToXml();
+        PadRomplerProcessor q2; q2.prepareToPlay (SR, BS);
+        q2.kitFromXml (*kit);
+        check (q2.getPad (S)->play == PlayMode::Scratch, "scratch: saved and loaded with the kit");
+
+        // the Pads tab shows the turntable instead of the envelope for a Scratch pad
+        std::unique_ptr<AudioProcessorEditor> ed (q.createEditor());
+        auto* pe = dynamic_cast<PadRomplerEditor*> (ed.get());
+        pe->selectPad (S);
+        pe->setSize (1400, 900);
+        MessageManager::getInstance()->runDispatchLoopUntil (50);
+        auto findPads = [&]() -> PadsPage* { for (auto* c : pe->getChildren()) if (auto* pp = dynamic_cast<PadsPage*> (c)) return pp; return nullptr; };
+        auto* pp = findPads();
+        check (pp != nullptr && pp->scratchPanel.isVisible() && ! pp->envelope.isVisible(), "scratch: the Pads tab swaps the envelope for the turntable");
+        pe->selectPad (padOfNote (37));
+        check (! pp->scratchPanel.isVisible() && pp->envelope.isVisible(), "scratch: other pads keep the envelope");
+        pe->selectPad (S);
+        if (auto* dir = std::getenv ("FLIPKIT_SHOTS"))
+        {
+            q.scratchCutButton = false;
+            spin (1, [&] (MidiBuffer& m) { m.addEvent (MidiMessage::noteOn (1, 36, 1.0f), 0); });
+            spin (300);
+            MessageManager::getInstance()->runDispatchLoopUntil (120);
+            File out (dir); out.createDirectory();
+            for (auto [name, comp] : { std::pair<const char*, Component*> { "scratch-pads-tab.png", pe }, { "scratch-panel.png", &pp->scratchPanel } })
+            {
+                auto img = comp->createComponentSnapshot (comp->getLocalBounds(), true, comp == pe ? 1.0f : 2.0f);
+                FileOutputStream os (out.getChildFile (name)); os.setPosition (0); os.truncate();
+                PNGImageFormat().writeImageToStream (img, os);
+            }
+        }
+        ed.reset();
+    }
+    {   // ---------------- decks: two tracks, tempo sync, crossfader
+        PadRomplerProcessor q; q.prepareToPlay (SR, BS);
+        q.internalBpm = 120.0;
+        // a "song": kicks at 100 BPM from 0.25 s, over an A minor chord (A C E with harmonics), 40 s
+        auto song = [] (double bpm, double first, double secs, std::initializer_list<double> notes, bool kicks = true)
+        {
+            auto sd = std::make_shared<SampleData>();
+            sd->sampleRate = 44100.0;
+            const int len = (int) (secs * sd->sampleRate);
+            sd->audio.setSize (2, len);
+            for (int i = 0; i < len; ++i)
+            {
+                const double t = i / sd->sampleRate;
+                float v = 0.0f;
+                for (double f : notes)
+                    for (int h = 1; h <= 3; ++h) v += (float) (0.08 / h * std::sin (MathConstants<double>::twoPi * f * h * t));
+                if (kicks && t >= first)
+                {
+                    const double beat = 60.0 / bpm;
+                    const double since = std::fmod (t - first, beat);
+                    v += (float) (0.8 * std::exp (-since * 30.0) * std::sin (MathConstants<double>::twoPi * 55.0 * since));
+                }
+                sd->audio.setSample (0, i, v); sd->audio.setSample (1, i, v);
+            }
+            return SamplePtr (sd);
+        };
+        const auto amSong = song (100.0, 0.25, 40.0, { 220.0, 261.63, 329.63 });
+        const auto an = Decks::analyse (*amSong);
+        check (std::abs (an.bpm - 100.0) < 0.15, "decks: finds the tempo (" + String (an.bpm, 2) + " BPM)");
+        check (std::abs (an.beatOffset - 0.25) < 0.015, "decks: finds where the first beat is (" + String (an.beatOffset, 3) + " s)");
+        check (an.key == 21, "decks: finds the key of an A minor track (" + Decks::keyName (an.key) + ")");
+        const auto cSong = song (100.0, 0.0, 20.0, { 261.63, 329.63, 392.0 }, false);
+        check (Decks::detectKey (*cSong) == 0, "decks: finds the key of a C major track");
+
+        check (Decks::camelot (21) == "8A" && Decks::camelot (0) == "8B" && Decks::camelot (7) == "9B" && Decks::camelot (18) == "11A",
+               "decks: Camelot numbers (Am 8A, C 8B, G 9B, F#m 11A)");
+        check (Decks::keyName (21, 2) == "Bm" && Decks::camelot (21, 2) == "10A", "decks: a key shifted up two semitones");
+        check (Decks::keysFit (21, 0) && Decks::keysFit (0, 7) && Decks::keysFit (21, 16) && ! Decks::keysFit (21, 18) && ! Decks::keysFit (0, 21 + 1),
+               "decks: which keys mix (relative, one step round the wheel; not two steps)");
+        check (Decks::tempoFits (100, 104) && Decks::tempoFits (100, 198) && Decks::tempoFits (140, 70.5) && ! Decks::tempoFits (100, 110),
+               "decks: which tempos mix (within 6%, or half / double time)");
+
+        Decks::TapTempo tap;
+        bool ready = false;
+        for (int i = 0; i < 8; ++i) ready = tap.tap (3.1 + i * 0.5 + ((i % 2) ? 0.012 : -0.01));
+        check (ready && std::abs (tap.bpm() - 120.0) < 0.6 && std::abs (tap.beatPhase() - 0.1) < 0.02,
+               "decks: tap tempo (120 BPM, beats at .1 s past the half second)");
+        tap.tap (20.0);
+        check (tap.taps.size() == 1, "decks: a pause starts a new tap count");
+
+        auto& A = q.decks.deck[0];
+        auto& B = q.decks.deck[1];
+        AudioBuffer<float> b (2, BS); MidiBuffer m;
+        auto run = [&] (double secs) { for (int i = 0; i < (int) (secs * SR / BS); ++i) { m.clear(); q.processBlock (b, m); } };
+        // measure: rms and zero-crossing frequency of the output over `secs`
+        auto measure = [&] (double secs)
+        {
+            double sum = 0; long n = 0, zc = 0, first = -1, last = -1; float prev = 0;
+            for (int i = 0; i < (int) (secs * SR / BS); ++i)
+            {
+                m.clear(); q.processBlock (b, m);
+                for (int s2 = 0; s2 < BS; ++s2, ++n)
+                {
+                    const float x = b.getSample (0, s2); sum += x * x;
+                    if (prev < 0 && x >= 0) { if (first < 0) first = n; last = n; ++zc; }
+                    prev = x;
+                }
+            }
+            return std::pair<float, double> { (float) std::sqrt (sum / jmax (1L, n)), zc > 1 ? (zc - 1) * SR / (double) (last - first) : 0.0 };
+        };
+        auto near = [] (double f, double want) { return std::abs (f - want) < want * 0.02; };
+
+        // a pure tone, to hear speed and key
+        auto tone = song (100.0, 0.0, 30.0, { 440.0 }, false);
+        // only harmonic 1 matters for the zero-crossing count: make a clean sine instead
+        {
+            auto sd = std::make_shared<SampleData>(); sd->sampleRate = 44100.0; sd->audio.setSize (2, 44100 * 30);
+            for (int i = 0; i < 44100 * 30; ++i) { const float v = 0.5f * (float) std::sin (MathConstants<double>::twoPi * 440.0 * i / 44100.0); sd->audio.setSample (0, i, v); sd->audio.setSample (1, i, v); }
+            tone = sd;
+        }
+        A.setTrack (tone);
+        A.bpm = 100.0;
+        q.decks.crossfader = 0.5f;
+        run (0.05);
+        check (A.live.load() && A.posSec.load() == 0.0, "decks: a loaded track sits at its cue");
+        A.playing = true;
+        run (0.5);
+        const double p0 = A.posSec.load();
+        const auto atNormal = measure (1.0);
+        check (A.atSpeed.load() && near (atNormal.second, 440.0) && std::abs (A.posSec.load() - p0 - 1.0) < 0.02,
+               "decks: Play spins it up to normal speed (44.1 k track in a 48 k host)");
+        A.sync = true;                                   // master 120, track 100: 20 % faster, same key
+        run (0.4);
+        const double p1 = A.posSec.load();
+        const auto synced = measure (1.0);
+        check (std::abs (A.tempoNow.load() - 120.0) < 0.5 && std::abs (A.posSec.load() - p1 - 1.2) < 0.05,
+               "decks: Sync plays it at the master tempo (" + String (A.tempoNow.load(), 1) + " BPM)");
+        check (near (synced.second, 440.0), "decks: ...keeping its key (keylock), " + String (synced.second, 1) + " Hz");
+        A.key = 2;
+        run (0.2);
+        const auto up2 = measure (0.8);
+        check (near (up2.second, 440.0 * std::pow (2.0, 2.0 / 12.0)), "decks: key shift +2 semitones");
+        A.key = 0;
+        A.keylock = false;
+        run (0.3);
+        const auto vinyl = measure (0.8);
+        check (near (vinyl.second, 528.0), "decks: keylock off: faster is higher, like vinyl (" + String (vinyl.second, 1) + " Hz)");
+        A.keylock = true;
+
+        // crossfader
+        q.decks.crossfader = 1.0f;
+        run (0.1);
+        check (measure (0.3).first < 1.0e-4f, "decks: crossfader all the way to B silences A");
+        q.decks.crossfader = 0.5f;
+        check (Decks::crossfade (0.5f, false).first == 1.0f && Decks::crossfade (0.5f, false).second == 1.0f
+               && Decks::crossfade (0.97f, true).first > 0.4f && Decks::crossfade (1.0f, true).first == 0.0f,
+               "decks: smooth curve is full in the middle; scratch curve cuts only at the very end");
+
+        // filter
+        A.sync = false;
+        A.filter = -0.95f;                                // low-pass well below 440 Hz
+        run (0.2);
+        const float lp = measure (0.5).first;
+        A.filter = 0.0f;
+        run (0.2);
+        const float open = measure (0.5).first;
+        check (lp < open * 0.25f, "decks: the filter low-passes when turned left");
+
+        // stop: brakes, then silence
+        A.playing = false;
+        run (0.15);
+        const double s0 = A.posSec.load();
+        run (1.0);
+        check (std::abs (A.posSec.load() - s0) < 0.2 && measure (0.3).first < 1.0e-3f, "decks: Stop brakes it to a halt, then silence");
+
+        // the hand
+        A.playing = true; run (0.5);
+        A.hand = true; run (0.3);
+        check (measure (0.3).first < 0.005f, "decks: a hand holding the record = silence");
+        const double h0 = A.posSec.load();
+        for (int i = 0; i < 40; ++i) { A.move (BS / SR); m.clear(); q.processBlock (b, m); }
+        run (0.05);
+        check (std::abs (A.posSec.load() - h0 - 40 * BS / SR) < 0.02, "decks: moving the platter moves the record");
+        A.hand = false;
+
+        // beat sync: kicks at 100 BPM from 0.25 s on deck A, synced to the 120 BPM clock
+        A.setTrack (amSong);
+        A.bpm = an.bpm; A.beatOffset = an.beatOffset;
+        A.sync = true; A.playing = true;
+        run (2.0);
+        check (std::abs (A.phase.load()) < 0.02, "decks: Sync lines its beats up with the master clock (" + String (A.phase.load(), 3) + " beats out)");
+        const double clock = q.decks.clockBeat();
+        const double deckBeat = (A.posSec.load() - A.beatOffset.load()) * A.bpm.load() / 60.0;
+        check (std::abs (Decks::phaseError (deckBeat, clock)) < 0.05, "decks: ...measured from its position too");
+        {   // in the audio itself: the kicks land on the master clock's beats
+            q.decks.crossfader = 0.0f;                   // deck A only
+            const double beatAt0 = q.decks.clockBeat();
+            const int total = (int) (3.0 * SR / BS) * BS;
+            std::vector<float> env ((size_t) total / 128, 0.0f);
+            int n0 = 0;
+            for (int i = 0; i < total / BS; ++i)
+            {
+                m.clear(); q.processBlock (b, m);
+                for (int s2 = 0; s2 < BS; ++s2, ++n0) env[(size_t) n0 / 128] += std::abs (b.getSample (0, s2));
+            }
+            const double bpsOut = 120.0 / 60.0 / SR;
+            double errSum = 0; int kicks = 0;
+            for (size_t w = 1; w + 1 < env.size(); ++w)
+                if (env[w] > env[w - 1] * 2.5f && env[w] > 20.0f)     // a sharp rise: a kick starts in this window
+                {
+                    const double beat = beatAt0 + (w * 128.0) * bpsOut;
+                    errSum += std::abs (Decks::phaseError (beat, 0.0)); ++kicks;
+                    w += 20;
+                }
+            const double meanErr = kicks > 0 ? errSum / kicks : 1.0;
+            check (kicks >= 5 && meanErr < 0.04, "decks: the kicks you hear land on the master beat (" + String (kicks) + " kicks, "
+                                                   + String (meanErr * 500.0, 1) + " ms off on average)");
+            q.decks.crossfader = 0.5f;
+        }
+        A.seekReq = 7.3;                                 // a jump off the beat: it falls back into phase
+        run (0.6);
+        check (std::abs (A.posSec.load() - 7.3) < 1.0, "decks: a jump while keylocked really moves the record (" + String (A.posSec.load(), 2) + " s)");
+        check (std::abs (A.phase.load()) < 0.03, "decks: after a jump it snaps back into phase");
+
+        // deck B joins, also synced: both on the same clock
+        B.setTrack (song (90.0, 0.4, 30.0, { 196.0 }));
+        const auto bn = Decks::analyse (*B.track());
+        B.bpm = bn.bpm; B.beatOffset = bn.beatOffset; B.sync = true; B.playing = true;
+        run (1.5);
+        const double beatA = (A.posSec.load() - A.beatOffset.load()) * A.bpm.load() / 60.0;
+        const double beatB = (B.posSec.load() - B.beatOffset.load()) * B.bpm.load() / 60.0;
+        check (std::abs (Decks::phaseError (beatA, beatB)) < 0.04 && std::abs (B.tempoNow.load() - 120.0) < 0.5,
+               "decks: two synced decks play in time with each other");
+
+        // the learned platter moves the focused deck
+        q.scratchPlatterMsg = Scratch::code (Scratch::platterCC, 1, 1);
+        q.decks.focus = 1;
+        B.sync = false; B.playing = false; run (1.2);
+        const double bb0 = B.posSec.load(), ab0 = A.posSec.load();
+        int cc = 20;
+        for (int i = 0; i < 40; ++i) { m.clear(); m.addEvent (MidiMessage::controllerEvent (1, 1, cc += 2), 0); q.processBlock (b, m); }
+        check (B.posSec.load() > bb0 + 0.3 && A.posSec.load() > ab0, "decks: a learned knob scratches the deck in focus");
+        q.decks.focus = -1;
+        q.scratchPlatterMsg = 0;
+
+        // end of the track
+        B.seekReq = 29.5; B.playing = true; B.sync = false;
+        run (1.5);
+        check (! B.playing.load(), "decks: stops at the end of the track");
+
+        // saved with the project: write deck A's track to a file
+        File wav = File::getSpecialLocation (File::tempDirectory).getChildFile ("fk-deck-test.wav");
+        {
+            wav.deleteFile();
+            WavAudioFormat fmt;
+            std::unique_ptr<AudioFormatWriter> w (fmt.createWriterFor (new FileOutputStream (wav), 44100.0, 2, 16, {}, 0));
+            w->writeFromAudioSampleBuffer (amSong->audio, 0, amSong->audio.getNumSamples());
+        }
+        check (q.loadDeck (0, wav) && A.track()->audio.getNumSamples() == amSong->audio.getNumSamples(), "decks: load a track from a file");
+        A.cue = 3.5; A.key = -1; q.decks.crossfader = 0.2f;
+        auto x = q.kitToXml();
+        PadRomplerProcessor q2; q2.prepareToPlay (SR, BS);
+        q2.kitFromXml (*x);
+        auto& A2 = q2.decks.deck[0];
+        check (A2.track() != nullptr && A2.track()->file == wav && std::abs (A2.bpm.load() - an.bpm) < 0.01 && A2.cue.load() == 3.5
+               && A2.key.load() == -1 && A2.sync.load() && std::abs (q2.decks.crossfader.load() - 0.2f) < 1e-6f,
+               "decks: saved and restored with the project");
+        q.decks.collectGarbage();
+        wav.deleteFile();
+
+        // ---- beat grids
+        {
+            namespace G = Decks::Grid;
+            check (std::abs (G::nearestBeat (1.46, 100.0, 0.25) - 1.45) < 1e-9, "grid: nearest beat line");
+            check (std::abs (G::downbeatAt (5.07, 100.0, 0.25, true) - (5.05 - 2.4 * 2)) < 1e-9, "grid: Beat 1 snaps to the nearest line, kept as the earliest downbeat");
+            const double moved = G::stretchAround (30.05, 100.0, 0.25, 100.5);      // the line nearest 30.05 s is at 30.25 s
+            const double kNew = std::round ((30.25 - moved) / G::beatLen (100.5));
+            check (std::abs (moved + kNew * G::beatLen (100.5) - 30.25) < 1e-9, "grid: stretching keeps the line at the playhead where it is");
+            check (G::barBeat (0.25, 100.0, 0.25) == "1.1" && G::barBeat (0.25 + 5 * 0.6, 100.0, 0.25) == "2.2" && G::barBeat (0.1, 100.0, 0.25) == "-",
+                   "grid: bar.beat counter");
+        }
+        {   // bars line up on Play; a beat jump keeps beat sync but moves the bars on purpose
+            q.decks.focus = -1;
+            for (auto& d : q.decks.deck) { d.playing = false; d.sync = false; }
+            run (0.5);
+            A.setTrack (amSong); A.bpm = 100.0; A.beatOffset = 0.25; A.cue = 0.0;
+            B.setTrack (song (90.0, 0.4, 30.0, { 196.0 })); B.bpm = 90.0; B.beatOffset = 0.4 + 2 * (60.0 / 90.0);   // beat 1 is the 3rd kick
+            run (0.1);
+            A.seekReq = 3.0; B.seekReq = 5.3;
+            A.sync = true; B.sync = true; A.playing = true; B.playing = true;
+            run (2.0);
+            auto beatOf = [] (Decks::Deck& d) { return (d.posSec.load() - d.beatOffset.load()) * d.bpm.load() / 60.0; };
+            const double barErr = Decks::phaseError (beatOf (A) / 4.0, beatOf (B) / 4.0) * 4.0;
+            check (std::abs (barErr) < 0.05, "grid: synced decks line their bars up, downbeat on downbeat (" + String (barErr, 3) + " beats)");
+            B.seekReq = B.posSec.load() + 60.0 / 90.0;     // a 1-beat jump
+            run (1.0);
+            const double after = Decks::phaseError (beatOf (A) / 4.0, beatOf (B) / 4.0) * 4.0;
+            check (std::abs (Decks::phaseError (beatOf (A), beatOf (B))) < 0.05 && std::abs (std::abs (after) - 1.0) < 0.06,
+                   "grid: a beat jump stays in time and keeps the shifted bars (" + String (after, 2) + ")");
+            B.beatOffset = B.beatOffset.load() + 60.0 / 90.0;   // fix beat 1 while playing: the bars line up again
+            run (1.0);
+            const double fixedErr = Decks::phaseError (beatOf (A) / 4.0, beatOf (B) / 4.0) * 4.0;
+            check (std::abs (fixedErr) < 0.05, "grid: moving beat 1 on a playing synced deck re-lines the bars up (" + String (fixedErr, 3) + ")");
+            for (auto& d : q.decks.deck) { d.playing = false; d.sync = false; }
+            run (1.0);
+        }
+
+        // ---- stems: six parts instead of the track, each muted instantly
+        {
+            for (auto& d : q.decks.deck) { d.playing = false; d.sync = false; d.keylock = true; d.key = 0; d.filter = 0.0f; }
+            q.decks.crossfader = 0.0f;                    // deck A only
+            run (1.0);
+            const double freqs[Decks::numStems] = { 300.0, 500.0, 700.0, 900.0, 1100.0, 1300.0 };   // drums bass other vocals guitar piano
+            auto makePart = [] (double rate, std::function<float (double)> f)
+            {
+                auto sd = std::make_shared<SampleData>(); sd->sampleRate = rate;
+                const int len = (int) (20.0 * rate);
+                sd->audio.setSize (2, len);
+                for (int i = 0; i < len; ++i) { const float v = f (i / rate); sd->audio.setSample (0, i, v); sd->audio.setSample (1, i, v); }
+                return SamplePtr (sd);
+            };
+            auto set = std::make_shared<Decks::StemSet>();
+            for (int st = 0; st < Decks::numStems; ++st)
+                set->stem[st] = makePart (44100.0, [f = freqs[st]] (double t) { return 0.1f * (float) std::sin (MathConstants<double>::twoPi * f * t); });
+            // the track itself at 48 kHz (stems come back at 44.1 kHz): the switch must keep the time
+            const auto mixTrack = makePart (48000.0, [&] (double t) { float v = 0; for (double f : freqs) v += 0.1f * (float) std::sin (MathConstants<double>::twoPi * f * t); return v; });
+            A.setTrack (mixTrack); A.bpm = 0.0;
+            for (auto& on : A.stemOn) on = true;
+            run (0.05);
+            A.playing = true;
+            run (1.5);
+            // magnitude of each part in the next `secs` of output (Goertzel)
+            auto parts = [&] (double secs)
+            {
+                std::array<double, Decks::numStems> mag {};
+                std::vector<float> x;
+                for (int i = 0; i < (int) (secs * SR / BS); ++i)
+                {
+                    m.clear(); q.processBlock (b, m);
+                    for (int s2 = 0; s2 < BS; ++s2) x.push_back (b.getSample (0, s2));
+                }
+                // Hann-windowed Goertzel over 2048-sample chunks: a few Hz of stretcher pitch error doesn't matter
+                constexpr int N = 2048;
+                int chunks = 0;
+                for (size_t start = 0; start + N <= x.size(); start += N, ++chunks)
+                    for (int st = 0; st < Decks::numStems; ++st)
+                    {
+                        const double w = MathConstants<double>::twoPi * freqs[st] / SR, c = 2.0 * std::cos (w);
+                        double s0 = 0, s1 = 0, s2 = 0;
+                        for (int i = 0; i < N; ++i)
+                        {
+                            const double win = 0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * i / (N - 1));
+                            s0 = x[start + (size_t) i] * win + c * s1 - s2; s2 = s1; s1 = s0;
+                        }
+                        mag[(size_t) st] += std::sqrt (jmax (0.0, s1 * s1 + s2 * s2 - c * s1 * s2)) / N;
+                    }
+                for (auto& v : mag) v /= jmax (1, chunks);
+                return mag;
+            };
+            const auto trackParts = parts (0.5);
+            const double before = A.posSec.load();
+            A.setStems (set);
+            run (0.01);
+            check (A.stemsLive.load() && std::abs (A.posSec.load() - before - 0.01) < 0.03,
+                   "stems: switching to stems carries on from the same moment (44.1 k stems under a 48 k track)");
+            run (0.3);
+            const auto all = parts (0.5);
+            bool same = true;
+            for (int st = 0; st < Decks::numStems; ++st) if (std::abs (all[(size_t) st] - trackParts[(size_t) st]) > 0.15 * trackParts[(size_t) st]) same = false;
+            check (same && A.atSpeed.load(), "stems: all six on sounds like the track (keylocked)");
+
+            A.stemOn[Decks::vocals] = false;
+            run (0.012);                                       // a couple of blocks: mutes are instant, not a stretcher-latency later
+            const auto justAfter = parts (0.1);
+            const auto muted = parts (0.4);
+            bool othersKept = true;
+            for (int st = 0; st < Decks::numStems; ++st)
+                if (st != Decks::vocals && std::abs (muted[(size_t) st] - all[(size_t) st]) > 0.15 * all[(size_t) st]) othersKept = false;
+            check (justAfter[Decks::vocals] < 0.03 * all[Decks::vocals] && muted[Decks::vocals] < 0.02 * all[Decks::vocals] && othersKept,
+                   "stems: muting the vocals takes them out at once and leaves the rest");
+            A.keylock = false;                                  // tape (vinyl) mode mixes the stems too
+            run (0.4);
+            const auto tapeParts = parts (0.4);
+            check (tapeParts[Decks::vocals] < 0.02 * all[Decks::vocals] && tapeParts[Decks::drums] > 0.7 * all[Decks::drums],
+                   "stems: mutes work with keylock off too");
+            A.keylock = true;
+            A.stemOn[Decks::vocals] = true;
+            run (0.4);
+            check (parts (0.3)[Decks::vocals] > 0.85 * all[Decks::vocals], "stems: unmuting brings them straight back");
+
+            // the TempoPAD's top rows on the Decks tab
+            q.decksView = true;
+            auto padNote = [&] (int pad) { m.clear(); m.addEvent (MidiMessage::noteOn (1, PadLayout::noteForPad (pad), 0.9f), 0); q.processBlock (b, m);
+                                           m.clear(); m.addEvent (MidiMessage::noteOff (1, PadLayout::noteForPad (pad)), 0); q.processBlock (b, m); };
+            padNote (2);                                        // row 1, column 3: deck A vocals
+            check (! A.stemOn[Decks::vocals].load(), "stem pads: row 1 left half mutes deck A's vocals");
+            padNote (2);
+            padNote (8 + 3);                                    // row 2, column 4: acapella
+            bool acapella = A.stemOn[Decks::vocals].load();
+            for (int st = 0; st < Decks::numStems; ++st) if (st != Decks::vocals && A.stemOn[st].load()) acapella = false;
+            check (acapella, "stem pads: the acapella pad leaves only the vocals");
+            padNote (8 + 3);
+            bool allOn = true; for (auto& on : A.stemOn) allOn = allOn && on.load();
+            check (allOn, "stem pads: pressing it again brings everything back");
+            padNote (8 + 2);                                    // instrumental
+            check (! A.stemOn[Decks::vocals].load() && A.stemOn[Decks::drums].load() && A.stemOn[Decks::piano].load(), "stem pads: instrumental takes only the vocals out");
+            padNote (8 + 2);
+            padNote (16 + 0);                                   // row 3: play / stop
+            check (! A.playing.load(), "stem pads: row 3 starts and stops the deck");
+            padNote (16 + 0);
+            check (A.playing.load(), "stem pads: ...and starts it again");
+            const auto deckBVoc = B.stemOn[Decks::vocals].load();
+            padNote (6);                                        // row 1, column 7: deck B vocals
+            check (B.stemOn[Decks::vocals].load() != deckBVoc && A.stemOn[Decks::vocals].load(), "stem pads: the right half is deck B");
+            B.stemOn[Decks::vocals] = true;
+            const int lowPad = 5 * PadLayout::cols + 1;         // a lower row still plays its pad
+            const auto hits = q.hitCounter[lowPad].load();
+            q.assignRegion (lowPad, makeTone (0.5, 220.0f), 0, 1, "low");
+            padNote (lowPad);
+            check (q.hitCounter[lowPad].load() > hits, "stem pads: the rows below still play the pads");
+            {   // lights: deck A's drums lit in the drum colour, its muted vocals dim
+                A.stemOn[Decks::vocals] = false;
+                q.processBlock (b, m);
+                PadLights pl (q);
+                const auto frame = Lights::render (pl.gather());
+                const auto drumsLed = frame[(size_t) Lights::ledForPad (0)], vocalLed = frame[(size_t) Lights::ledForPad (2)];
+                const auto drumCol = Lights::stemColour (Decks::drums);
+                check (drumsLed.r >= drumCol.r * 0.9 && vocalLed.r + vocalLed.g + vocalLed.b < 40,
+                       "stem pads: the lights show which stems are on");
+                A.stemOn[Decks::vocals] = true;
+            }
+            q.decksView = false;
+
+            // saved with the project: the stem files and which are muted
+            File dir = File::getSpecialLocation (File::tempDirectory).getChildFile ("fk-stems-test");
+            dir.deleteRecursively(); dir.createDirectory();
+            auto wavOut = [] (const File& f, const SampleData& sd)
+            {
+                WavAudioFormat fmt;
+                std::unique_ptr<AudioFormatWriter> w (fmt.createWriterFor (new FileOutputStream (f), sd.sampleRate, 2, 24, {}, 0));
+                w->writeFromAudioSampleBuffer (sd.audio, 0, sd.audio.getNumSamples());
+            };
+            const File trackFile = dir.getChildFile ("song.wav");
+            wavOut (trackFile, *mixTrack);
+            q.loadDeck (0, trackFile);
+            auto fileSet = std::make_shared<Decks::StemSet>();
+            Array<File> stemFiles;
+            for (int st = 0; st < Decks::numStems; ++st)
+            {
+                static const char* const nm[] = { "drums", "bass", "other", "vocals", "guitar", "piano" };
+                const File f = dir.getChildFile (String ("song - ") + nm[st] + ".wav");
+                wavOut (f, *set->stem[st]);
+                stemFiles.add (f);
+                fileSet->stem[st] = q.readTrack (f);
+            }
+            A.setStems (fileSet);
+            A.stemOn[Decks::bass] = false;
+            auto xs = q.kitToXml();
+            PadRomplerProcessor q4; q4.prepareToPlay (SR, BS);
+            q4.kitFromXml (*xs);
+            const auto& A4 = q4.decks.deck[0];
+            check (A4.stems() != nullptr && A4.stems()->stem[Decks::piano]->file == stemFiles[Decks::piano] && ! A4.stemOn[Decks::bass].load()
+                   && A4.stemOn[Decks::drums].load(), "stems: saved with the project, mutes included");
+            TrackLibrary tl (q);
+            tl.rememberStems (trackFile, stemFiles);
+            tl.remember (trackFile, Decks::Analysis { 100.0, 0.1, 21 }, 20.0);
+            check (tl.stemsFor (trackFile) == stemFiles, "stems: remembered with the track in the library (and kept when the grid is saved)");
+            A.stemOn[Decks::bass] = true;
+            A.playing = false;
+            run (0.5);
+            q.decks.crossfader = 0.5f;
+            dir.deleteRecursively();
+        }
+
+        // ---- the Decks tab and the track finder
+        File lib = File::getSpecialLocation (File::tempDirectory).getChildFile ("fk-deck-library");
+        lib.deleteRecursively(); lib.createDirectory();
+        auto writeWav = [] (const File& f, const SampleData& sd)
+        {
+            WavAudioFormat fmt;
+            std::unique_ptr<AudioFormatWriter> w (fmt.createWriterFor (new FileOutputStream (f), sd.sampleRate, 2, 16, {}, 0));
+            w->writeFromAudioSampleBuffer (sd.audio, 0, sd.audio.getNumSamples());
+        };
+        writeWav (lib.getChildFile ("Am 100.wav"), *amSong);
+        writeWav (lib.getChildFile ("C major 102.wav"), *song (102.0, 0.1, 20.0, { 261.63, 329.63, 392.0 }));
+        lib.getChildFile ("sub").createDirectory();
+        writeWav (lib.getChildFile ("sub").getChildFile ("F#m 128.wav"), *song (128.0, 0.2, 20.0, { 185.0, 220.0, 277.18 }));
+
+        PadRomplerProcessor q3; q3.prepareToPlay (SR, BS);
+        std::unique_ptr<AudioProcessorEditor> ed (q3.createEditor());
+        auto* pe = dynamic_cast<PadRomplerEditor*> (ed.get());
+        pe->setSize (1400, 900);
+        DecksPage* dp = nullptr;
+        for (auto* c : pe->getChildren()) if (auto* x = dynamic_cast<DecksPage*> (c)) dp = x;
+        TextButton* decksTab = nullptr;
+        for (auto* c : pe->getChildren()) if (auto* tb = dynamic_cast<TextButton*> (c)) if (tb->getButtonText() == "DECKS") decksTab = tb;
+        check (dp != nullptr && decksTab != nullptr, "decks tab: there's a DECKS tab");
+        decksTab->triggerClick();
+        MessageManager::getInstance()->runDispatchLoopUntil (50);
+        check (dp->isVisible() && q3.decks.focus.load() == 0, "decks tab: showing it puts deck A in focus for the learned platter");
+
+        dp->setLibraryFolder (lib);
+        for (int i = 0; i < 400 && (dp->getLibrary().busy() || dp->shownTracks().size() < 3); ++i)
+            MessageManager::getInstance()->runDispatchLoopUntil (50);
+        MessageManager::getInstance()->runDispatchLoopUntil (100);
+        auto tracks = dp->shownTracks();
+        auto findT = [&] (const String& n) -> TrackLibrary::Entry { for (auto& e : tracks) if (e.name == n) return e; return {}; };
+        check (tracks.size() == 3, "finder: finds the songs in a folder and its subfolders (" + String ((int) tracks.size()) + ")");
+        const auto e1 = findT ("Am 100"), e2 = findT ("C major 102"), e3 = findT ("F#m 128");
+        check (std::abs (e1.bpm - 100.0) < 0.3 && std::abs (e2.bpm - 102.0) < 0.3 && std::abs (e3.bpm - 128.0) < 0.3,
+               "finder: works out each track's tempo (" + String (e1.bpm, 1) + ", " + String (e2.bpm, 1) + ", " + String (e3.bpm, 1) + ")");
+        check (e1.key == 21 && e2.key == 0 && e3.key == 18, "finder: and its key (" + Decks::camelot (e1.key) + ", " + Decks::camelot (e2.key) + ", " + Decks::camelot (e3.key) + ")");
+        Decks::Analysis remembered; double secs = 0;
+        check (dp->getLibrary().cached (lib.getChildFile ("Am 100.wav"), remembered, secs) && std::abs (remembered.bpm - e1.bpm) < 0.01 && std::abs (secs - 40.0) < 0.1,
+               "finder: remembers results (no second analysis)");
+
+        dp->loadTrack (0, lib.getChildFile ("Am 100.wav"));
+        for (int i = 0; i < 200 && q3.decks.deck[0].track() == nullptr; ++i) MessageManager::getInstance()->runDispatchLoopUntil (50);
+        check (q3.decks.deck[0].track() != nullptr && std::abs (q3.decks.deck[0].bpm.load() - 100.0) < 0.3 && q3.decks.deck[0].trackKey.load() == 21,
+               "decks tab: loading a track sets its tempo and key");
+        {   // grid edits from the deck's buttons, remembered with the track
+            auto& v = *dp->deckViews[0];
+            auto& dk = q3.decks.deck[0];
+            const double bpm0 = dk.bpm.load(), off0 = dk.beatOffset.load();
+            dk.seekReq = 10.0;
+            { AudioBuffer<float> b3 (2, BS); MidiBuffer m3; for (int i = 0; i < 10; ++i) { m3.clear(); q3.processBlock (b3, m3); } }
+            check (v.slideGrid (0.005) && std::abs (dk.beatOffset.load() - (off0 + 0.005)) < 1e-9, "grid ui: slide later 5 ms");
+            check (v.stretchGrid (0.01) && std::abs (dk.bpm.load() - (bpm0 + 0.01)) < 1e-9, "grid ui: stretch +0.01 BPM");
+            check (v.setBeatOne (true) && Decks::Grid::barBeat (10.0 + 1e-3, dk.bpm.load(), dk.beatOffset.load()).endsWith (".1"),
+                   "grid ui: Beat 1 makes the line at the playhead a downbeat");
+            const double cueTarget = Decks::Grid::nearestBeat (10.0, dk.bpm.load(), dk.beatOffset.load());
+            dk.seekReq = cueTarget + 0.07;
+            { AudioBuffer<float> b3 (2, BS); MidiBuffer m3; for (int i = 0; i < 10; ++i) { m3.clear(); q3.processBlock (b3, m3); } }
+            v.setCue();
+            check (std::abs (dk.cue.load() - cueTarget) < 1e-6, "grid ui: with Quantize, CUE lands on the beat");
+            v.lockButton.triggerClick();
+            MessageManager::getInstance()->runDispatchLoopUntil (30);
+            const double lockedOff = dk.beatOffset.load();
+            check (dk.gridLocked.load() && ! v.slideGrid (0.005) && ! v.setBeatOne (true) && dk.beatOffset.load() == lockedOff,
+                   "grid ui: a locked grid can't be changed");
+            Decks::Analysis got; double secs = 0; bool locked = false;
+            check (dp->getLibrary().cached (lib.getChildFile ("Am 100.wav"), got, secs, &locked) && locked
+                   && std::abs (got.bpm - dk.bpm.load()) < 1e-9 && std::abs (got.beatOffset - lockedOff) < 1e-9,
+                   "grid ui: the fixed, locked grid is remembered with the track");
+            v.lockButton.triggerClick();
+            MessageManager::getInstance()->runDispatchLoopUntil (30);
+            dk.bpm = bpm0; dk.beatOffset = off0;
+            dk.seekReq = 0.0;
+        }
+        dp->setFits (DecksPage::fitsA);
+        tracks = dp->shownTracks();
+        check (tracks.size() == 2 && findT ("C major 102").analysed && findT ("Am 100").analysed && ! findT ("F#m 128").analysed,
+               "finder: Fits A keeps tracks in mixing range (C major 102 with Am 100) and drops the rest (F#m 128)");
+        q3.decks.deck[0].key = 3;                         // shift A up to C minor (5A): now F#m (11A) still doesn't fit, C major doesn't either
+        dp->refreshList();
+        check (dp->shownTracks().empty(), "finder: follows the deck's key shift");
+        q3.decks.deck[0].key = 0;
+        dp->setFits (DecksPage::fitsOff);
+
+        dp->loadTrack (1, lib.getChildFile ("C major 102.wav"));
+        for (int i = 0; i < 200 && q3.decks.deck[1].track() == nullptr; ++i) MessageManager::getInstance()->runDispatchLoopUntil (50);
+        dp->focusDeck (1);
+        check (q3.decks.focus.load() == 1, "decks tab: clicking a deck gives it the focus");
+        q3.decks.deck[0].sync = true; q3.decks.deck[1].sync = true;
+        q3.decks.deck[0].playing = true; q3.decks.deck[1].playing = true;
+        q3.decks.crossfader = 0.35f;
+        {   // deck A with stems (copies of its track, for the picture), vocals muted
+            auto set = std::make_shared<Decks::StemSet>();
+            for (auto& st : set->stem) st = q3.decks.deck[0].track();
+            q3.decks.deck[0].setStems (set);
+            q3.decks.deck[0].stemOn[Decks::vocals] = false;
+            dp->deckViews[0]->stemsChanged();
+            check (dp->deckViews[0]->stemButtons[Decks::drums].isVisible() && ! dp->deckViews[0]->splitButton.isVisible()
+                   && dp->deckViews[1]->splitButton.isVisible(), "stems ui: a deck with stems shows its stem buttons, one without offers Split");
+        }
+        {
+            AudioBuffer<float> b3 (2, BS); MidiBuffer m3;
+            for (int i = 0; i < (int) (3.0 * SR / BS); ++i) { m3.clear(); q3.processBlock (b3, m3); }
+        }
+        MessageManager::getInstance()->runDispatchLoopUntil (150);
+        if (auto* dir = std::getenv ("FLIPKIT_SHOTS"))
+        {
+            File out (dir); out.createDirectory();
+            auto img = pe->createComponentSnapshot (pe->getLocalBounds(), true, 1.0f);
+            FileOutputStream os (out.getChildFile ("decks-tab.png")); os.setPosition (0); os.truncate();
+            PNGImageFormat().writeImageToStream (img, os);
+        }
+        TextButton* padsTab = nullptr;
+        for (auto* c : pe->getChildren()) if (auto* tb = dynamic_cast<TextButton*> (c)) if (tb->getButtonText() == "PADS") padsTab = tb;
+        padsTab->triggerClick();
+        MessageManager::getInstance()->runDispatchLoopUntil (30);
+        check (q3.decks.focus.load() == -1, "decks tab: leaving it hands the learned platter back to the pads");
+        ed.reset();
+        lib.deleteRecursively();
     }
     {   // ---------------- colour themes
         using namespace UI;

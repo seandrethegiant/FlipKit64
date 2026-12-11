@@ -186,10 +186,13 @@ PadsPage::PadsPage (EditorContext& c) : ctx (c), proc (c.getProc())
     playBox.addItem ("One-shot (plays to the end)", 1);
     playBox.addItem ("Hold (plays while held)", 2);
     playBox.addItem ("Toggle (press again to stop)", 3);
+    playBox.addItem ("Scratch (a record on a turntable)", 4);
     playBox.setTooltip ("One-shot for drum hits. Hold: plays only while you hold the pad (one step from the sequencer). "
-                        "Toggle: one press starts it, the next stops it - good for long loops and records.");
+                        "Toggle: one press starts it, the next stops it - good for long loops and records. "
+                        "Scratch: the pad becomes a record you scratch with the turntable here or a knob, strip or jog wheel.");
     playBox.onChange = [this] { if (refreshing) return; const auto m = (PlayMode) (playBox.getSelectedId() - 1);
-                                proc.updatePad (ctx.getSelectedPad(), [m] (PadState& p) { p.play = m; }); };
+                                proc.updatePad (ctx.getSelectedPad(), [m] (PadState& p) { p.play = m; });
+                                refreshPanel(); };
     addAndMakeVisible (playBox);
     for (auto* b : { &stopAllButton, &clearAllButton }) { styleButton (*b); addAndMakeVisible (b); }
     stopAllButton.setTooltip ("Stop every sound that's still playing (Esc)");
@@ -217,6 +220,7 @@ PadsPage::PadsPage (EditorContext& c) : ctx (c), proc (c.getProc())
     setupKnob (end, 0.0, 1.0, 0.001, 0.0, [] (double v) { return String (v * 100.0, 1) + "%"; },
                [] (PadState& p, double v) { p.end = (float) jmax (v, (double) p.start + 0.001); });
     addAndMakeVisible (envelope);
+    addChildComponent (scratchPanel);
     setupKnob (cutoff, 20.0, 20000.0, 1.0, 1000.0,
                [] (double v) { return v >= 19999.0 ? String ("Off") : v < 1000.0 ? String ((int) v) + " Hz" : String (v / 1000.0, 1) + " kHz"; },
                [] (PadState& p, double v) { p.cutoff = (float) v; });
@@ -346,6 +350,10 @@ void PadsPage::refreshPanel()
     layerList.repaint();
     envelope.graph.refresh();
     envelope.refresh();
+    const bool scratching = pad->play == PlayMode::Scratch;     // a turntable instead of the envelope
+    envelope.setVisible (! scratching);
+    scratchPanel.setVisible (scratching);
+    if (scratching) { proc.scratchDeck = sel; scratchPanel.refresh(); }
 }
 
 void PadsPage::showStatus (const String& message)
@@ -418,6 +426,7 @@ void PadsPage::resized()
     }
     pr.removeFromTop (10);
     envelope.setBounds (pr.removeFromTop (196));
+    scratchPanel.setBounds (envelope.getBounds());
     pr.removeFromTop (8);
     Knob* rows[2][4] = { { &level, &pan, &tune, &fine }, { &start, &end, &cutoff, &reso } };
     const int kw = pr.getWidth() / 4, kh = 78;
@@ -574,7 +583,8 @@ PadRomplerEditor::PadRomplerEditor (PadRomplerProcessor& p)
     addChildComponent (padsPage);
     addChildComponent (samplerPage);
     addChildComponent (sequencerPage);
-    for (int i = 0; i < 3; ++i)
+    addChildComponent (decksPage);
+    for (int i = 0; i < numTabs; ++i)
     {
         styleButton (tabButtons[i]);
         tabButtons[i].setClickingTogglesState (false);
@@ -623,6 +633,9 @@ PadRomplerEditor::PadRomplerEditor (PadRomplerProcessor& p)
     proc.transportMsg[PadRomplerProcessor::tbStop]   = settings->getIntValue ("transportStop", PadRomplerProcessor::defaultStopCode);
     proc.transportMsg[PadRomplerProcessor::tbPlay]   = settings->getIntValue ("transportPlay", 0);
     proc.transportMsg[PadRomplerProcessor::tbRecord] = settings->getIntValue ("transportRecord", 0);
+    proc.scratchPlatterMsg = settings->getIntValue ("scratchPlatter", 0);
+    proc.scratchCutMsg = settings->getIntValue ("scratchCut", 0);
+    proc.scratchSensitivity = (float) jlimit (0.25, 8.0, settings->getDoubleValue ("scratchSensitivity", 1.0));
     smartSort = settings->getBoolValue ("smartSort", true);
     proc.easyLayout = jlimit (0, 2, settings->getIntValue ("easyLayout", 0));
     {   // MIDI learn: the note for each pad, 64 numbers (-1 = none); missing = the TempoPAD layout
@@ -769,8 +782,9 @@ void PadRomplerEditor::showTab (int tab)
     padsPage.setVisible (tab == 0);
     samplerPage.setVisible (tab == 1);
     sequencerPage.setVisible (tab == 2);
+    decksPage.setVisible (tab == 3);
     proc.samplerView = tab == 1;
-    for (int i = 0; i < 3; ++i) tabButtons[i].setToggleState (i == tab, dontSendNotification);
+    for (int i = 0; i < numTabs; ++i) tabButtons[i].setToggleState (i == tab, dontSendNotification);
     if (tab == 2) sequencerPage.padsChanged();
 }
 
@@ -1095,6 +1109,32 @@ void PadRomplerEditor::stopAllRequested()
 #if FLIPKIT_STEMS
 void PadRomplerEditor::splitStemsRequested (const SamplePtr& sample)
 {
+    SafePointer<PadRomplerEditor> safe (this);
+    runStemSplit (sample, [safe] (const File& folder, const Array<File>& stems)
+    {
+        if (safe == nullptr) return;
+        PopupMenu m;
+        m.addSectionHeader ("Stems saved to " + folder.getFileName());
+        for (int i = 0; i < stems.size(); ++i)
+            m.addItem (i + 1, "Open " + String (StemSeparator::stemName (i)) + " in the Sampler");
+        m.addSeparator();
+        m.addItem (100, "Show the folder");
+        m.showMenuAsync (PopupMenu::Options(), [safe, stems, folder] (int r)
+        {
+            if (r == 100) folder.revealToUser();
+            else if (r > 0 && safe != nullptr && r <= stems.size()) safe->openInSampler (stems[r - 1]);
+        });
+    });
+}
+
+bool PadRomplerEditor::splitStemsThen (const SamplePtr& sample, std::function<void (const Array<File>&)> done)
+{
+    runStemSplit (sample, [done] (const File&, const Array<File>& stems) { if (done) done (stems); });
+    return true;
+}
+
+void PadRomplerEditor::runStemSplit (const SamplePtr& sample, std::function<void (const File&, const Array<File>&)> onDone)
+{
     if (sample == nullptr) return;
     SafePointer<PadRomplerEditor> safe (this);
 
@@ -1120,10 +1160,10 @@ void PadRomplerEditor::splitStemsRequested (const SamplePtr& sample)
         return;
     }
 
-    auto go = [safe, sample]
+    auto go = [safe, sample, onDone]
     {
         if (safe == nullptr) return;
-        StemJob::start (sample, [safe] (const String& error, const File& folder, const Array<File>& stems)
+        StemJob::start (sample, [safe, onDone] (const String& error, const File& folder, const Array<File>& stems)
         {
             if (error == "cancelled") return;
             if (error.isNotEmpty())
@@ -1131,18 +1171,7 @@ void PadRomplerEditor::splitStemsRequested (const SamplePtr& sample)
                 AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Couldn't split the stems", error);
                 return;
             }
-            if (safe == nullptr) return;
-            PopupMenu m;
-            m.addSectionHeader ("Stems saved to " + folder.getFileName());
-            for (int i = 0; i < stems.size(); ++i)
-                m.addItem (i + 1, "Open " + String (StemSeparator::stemName (i)) + " in the Sampler");
-            m.addSeparator();
-            m.addItem (100, "Show the folder");
-            m.showMenuAsync (PopupMenu::Options(), [safe, stems, folder] (int r)
-            {
-                if (r == 100) folder.revealToUser();
-                else if (r > 0 && safe != nullptr && r <= stems.size()) safe->openInSampler (stems[r - 1]);
-            });
+            if (safe != nullptr && onDone) onDone (folder, stems);
         });
     };
 
@@ -1199,6 +1228,49 @@ void PadRomplerEditor::padNotesChanged()
         settings->saveIfNeeded();
     }
     for (auto* b : padsPage.padButtons) b->repaint();
+}
+
+void PadRomplerEditor::scratchControlsChanged()
+{
+    if (settings != nullptr)
+    {
+        settings->setValue ("scratchPlatter", proc.scratchPlatterMsg.load());
+        settings->setValue ("scratchCut", proc.scratchCutMsg.load());
+        settings->setValue ("scratchSensitivity", (double) proc.scratchSensitivity.load());
+        settings->saveIfNeeded();
+    }
+    padsPage.scratchPanel.refresh();
+}
+
+void PadRomplerEditor::learnScratchControl (int which)
+{
+    String msg;
+    if (which == PadRomplerProcessor::learnPlatter)
+        msg = "Move the knob, touch strip or pitch bend that should scratch the record.\n\n"
+              "Turn it up to push the record forwards, down to pull it back.";
+    else if (which == PadRomplerProcessor::learnPlatterJog)
+        msg = "Turn the jog wheel or endless knob that should scratch the record, a click or two forwards (clockwise).";
+    else if (which == PadRomplerProcessor::learnCut)
+        msg = "Move the fader, or press the pad or button, that should cut the sound.\n\n"
+              "A fader cuts at the bottom; a pad or button cuts while you hold it.";
+    else return;
+    scratchLearnSeen = proc.scratchLearned.load();
+    proc.scratchLearn = which;
+    scratchLearnWindow = std::make_unique<AlertWindow> ("Scratch controller", msg, MessageBoxIconType::NoIcon, this);
+    scratchLearnWindow->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+    scratchLearnWindow->enterModalState (true, ModalCallbackFunction::create ([this] (int)
+    {
+        proc.scratchLearn = PadRomplerProcessor::learnNone;
+        scratchControlsChanged();
+    }), false);
+}
+
+void PadRomplerEditor::scratchLearnTick()
+{
+    if (scratchLearnWindow == nullptr || proc.scratchLearned.load() == scratchLearnSeen) return;
+    scratchLearnSeen = proc.scratchLearned.load();
+    scratchLearnWindow->exitModalState (1);             // taught: close (the callback saves it)
+    scratchLearnWindow.reset();
 }
 
 void PadRomplerEditor::padLearnMessage()
@@ -1380,6 +1452,7 @@ void PadRomplerEditor::timerCallback()
     sequencerPage.historyTick();
     drainMidiLog();
     padLearnTick();
+    scratchLearnTick();
     // Follow the TempoPAD's mode buttons: User/Easy open the sequencer, Drum goes back.
     const int mode = proc.ctrlMode.load();
     if (mode != lastCtrlMode)
@@ -1427,7 +1500,7 @@ void PadRomplerEditor::resized()
     auto area = getLocalBounds();
     auto top = area.removeFromTop (52).reduced (16, 12);
     top.removeFromLeft (205);
-    for (auto& t : tabButtons) { t.setBounds (top.removeFromLeft (110)); top.removeFromLeft (6); }
+    for (auto& t : tabButtons) { t.setBounds (top.removeFromLeft (100)); top.removeFromLeft (6); }
     masterSlider.setBounds (top.removeFromRight (124));
     masterLabel.setBounds (top.removeFromRight (50));
     top.removeFromRight (12);
@@ -1448,6 +1521,7 @@ void PadRomplerEditor::resized()
     padsPage.setBounds (contentArea);
     samplerPage.setBounds (contentArea);
     sequencerPage.setBounds (contentArea);
+    decksPage.setBounds (contentArea);
 
     auto br = browserArea.reduced (10);
     br.removeFromTop (22);

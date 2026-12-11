@@ -1,0 +1,199 @@
+#pragma once
+#include "Common.h"
+#include "Decks.h"
+
+// ---- Track library: a folder of songs with their tempo and key, worked out in the background and remembered.
+class TrackLibrary : private juce::Thread
+{
+public:
+    struct Entry
+    {
+        juce::File file;
+        juce::String name;
+        double bpm = 0.0, beatOffset = 0.0, seconds = 0.0;
+        int key = -1;
+        bool analysed = false, failed = false;
+    };
+
+    explicit TrackLibrary (PadRomplerProcessor& p);
+    ~TrackLibrary() override;
+
+    void setFolder (const juce::File& folder);         // scans it (and its subfolders), then analyses what's new
+    juce::File getFolder() const { return folder; }
+    std::vector<Entry> snapshot() const;               // the list as it is now
+    int progressDone() const { return done.load(); }
+    int progressTotal() const { return total.load(); }
+    bool busy() const { return isThreadRunning(); }
+    std::atomic<int> changes { 0 };                    // bumped when the list or a result changes
+
+    // The remembered analysis for a file, if it's still the same file.
+    bool cached (const juce::File& f, Decks::Analysis& out, double& seconds, bool* gridLocked = nullptr) const;
+    void remember (const juce::File& f, const Decks::Analysis& a, double seconds, bool gridLocked = false);
+    // A track's stems (drums, bass, other, vocals, guitar, piano), once split. Empty if none, or one is missing.
+    void rememberStems (const juce::File& track, const juce::Array<juce::File>& stems);
+    juce::Array<juce::File> stemsFor (const juce::File& track) const;
+
+    static Decks::Analysis analyseFile (PadRomplerProcessor& p, const juce::File& f, double& seconds, SamplePtr* keep = nullptr);
+    static juce::File cacheFile();
+
+private:
+    void run() override;
+    void loadCache();
+    void saveCache() const;
+    static juce::String stamp (const juce::File& f);   // size + modification time
+
+    PadRomplerProcessor& proc;
+    juce::File folder;
+    mutable juce::CriticalSection lock;
+    std::vector<Entry> entries;
+    juce::var cache;                                    // path -> { stamp, bpm, offset, key, seconds }
+    std::atomic<int> done { 0 }, total { 0 };
+};
+
+class DecksPage;
+
+// ---- One deck: track info, waveform overview and close-up, the platter, transport and tempo.
+class DeckView : public juce::Component,
+                 public juce::FileDragAndDropTarget,
+                 public juce::DragAndDropTarget
+{
+public:
+    DeckView (DecksPage& page, EditorContext& ctx, int index);
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void tick();                                       // ~30 Hz from the page
+    void trackChanged();                               // a new track is on: rebuild the waveform
+    void mouseDown (const juce::MouseEvent&) override;
+
+    bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
+    void filesDropped (const juce::StringArray& files, int, int) override;
+    bool isInterestedInDragSource (const SourceDetails& d) override { return d.description.toString() == EditorContext::dragId; }
+    void itemDropped (const SourceDetails&) override;
+
+    struct Wave : public juce::Component
+    {
+        Wave (DeckView& v, bool zoom) : view (v), zoomed (zoom) {}
+        void paint (juce::Graphics&) override;
+        void mouseDown (const juce::MouseEvent&) override;
+        void mouseDrag (const juce::MouseEvent&) override;
+        void mouseUp (const juce::MouseEvent&) override;
+        DeckView& view;
+        bool zoomed;
+        double dragLast = 0.0;
+    };
+    struct Platter : public juce::Component
+    {
+        explicit Platter (DeckView& v) : view (v) {}
+        void paint (juce::Graphics&) override;
+        void mouseDown (const juce::MouseEvent&) override;
+        void mouseDrag (const juce::MouseEvent&) override;
+        void mouseUp (const juce::MouseEvent&) override;
+        DeckView& view;
+        double lastAngle = 0.0;
+        bool dragging = false;
+    };
+
+    juce::TextButton cueButton { "CUE" }, playButton { "PLAY" }, syncButton { "SYNC" }, keylockButton { "KEYLOCK" },
+                     tapButton { "TAP" }, doubleButton { "x2" }, halfButton { "/2" }, keyDown { "-" }, keyUp { "+" },
+                     loadButton { "Load..." },
+                     beatOneButton { "Beat 1" }, slideEarlier { "<" }, slideLater { ">" }, squeeze { "-" }, widen { "+" },
+                     lockButton { "Lock" }, jumpBack { "<<" }, jumpForward { ">>" }, jumpSizeButton { "4" },
+                     splitButton { "Split stems" };
+    juce::TextButton stemButtons[Decks::numStems];     // in the stem splitter's order
+    void stemsChanged();                               // stems arrived / went: refresh the row
+    juce::Slider pitch;
+    int jumpBeats = 4;
+
+    // grid edits (the buttons call these); false if the grid is locked or the track has no tempo
+    bool setBeatOne (bool snap);
+    bool slideGrid (double seconds);
+    bool stretchGrid (double bpmChange);
+    void beatJump (int beats);
+    void setCue();                                     // stopped: the cue goes here (on the beat with Quantize)
+    double snapped (double seconds) const;             // on the nearest beat with Quantize
+
+private:
+    friend class DecksPage;
+    void refreshButtons();
+    void doTap();
+    void gridEdited();                                 // remember the fixed grid with the track
+    juce::String infoText() const;
+    juce::Colour deckColour() const;
+
+    DecksPage& page;
+    EditorContext& ctx;
+    PadRomplerProcessor& proc;
+    const int index;
+    Decks::Deck& deck;
+    Wave overview { *this, false }, zoom { *this, true };
+    Platter platter { *this };
+    juce::Label title, info, keyLabel, gridLabel, stemsLabel;
+    bool splitting = false;
+    std::vector<float> peaks;                          // loudest value in each block of `peakBlock` samples
+    static constexpr int peakBlock = 256;
+    double trackSeconds = 0.0, srcRate = 44100.0;
+    Decks::TapTempo taps;
+    bool loading = false, dragOver = false;
+    juce::uint32 infoHold = 0;                         // a message shows until then
+    void say (const juce::String& message);
+};
+
+// ---- The Decks tab.
+class DecksPage : public juce::Component, private juce::Timer, private juce::TableListBoxModel
+{
+public:
+    explicit DecksPage (EditorContext&);
+    ~DecksPage() override;
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void visibilityChanged() override;
+
+    void loadTrack (int deck, const juce::File& file);  // reads and analyses in the background
+    void loadStems (int deck, const juce::Array<juce::File>& stems);   // background; only if the deck still has that track
+    void splitStems (int deck);                         // run the stem splitter on the deck's track
+    void focusDeck (int deck);                          // the learned platter / Cut drive this deck
+    void saveGrid (int deck);                           // remember deck's grid with its track
+    int focusedDeck() const { return focus; }
+    TrackLibrary& getLibrary() { return library; }
+    void setLibraryFolder (const juce::File& f);
+    std::vector<TrackLibrary::Entry> shownTracks() const { return shown; }   // the finder's list, filtered and sorted
+    void refreshList();
+    enum FitsFilter { fitsOff = 0, fitsA, fitsB };
+    void setFits (int which);                           // show only tracks that mix with deck A or B
+    std::unique_ptr<DeckView> deckViews[Decks::numDecks];
+
+private:
+    void timerCallback() override;
+    // the finder's table
+    int getNumRows() override { return (int) shown.size(); }
+    void paintRowBackground (juce::Graphics&, int row, int w, int h, bool selected) override;
+    void paintCell (juce::Graphics&, int row, int col, int w, int h, bool selected) override;
+    void sortOrderChanged (int col, bool forwards) override;
+    void cellDoubleClicked (int row, int col, const juce::MouseEvent&) override;
+    juce::var getDragSourceDescription (const juce::SparseSet<int>&) override;
+    bool fitsDeck (const TrackLibrary::Entry&, int deck) const;
+
+    EditorContext& ctx;
+    PadRomplerProcessor& proc;
+    TrackLibrary library { proc };
+    juce::ThreadPool loader { juce::ThreadPoolOptions{}.withThreadName ("FlipKit64 deck loader").withNumberOfThreads (1) };
+    int focus = 0;
+
+    // mixer
+    juce::Slider volume[Decks::numDecks], filter[Decks::numDecks], crossfader;
+    juce::TextButton curveButton { "Smooth" }, masterTap { "TAP" }, masterDown { "-" }, masterUp { "+" }, quantizeButton { "Quantize" };
+    juce::Label masterLabel, mixLabel;
+    Decks::TapTempo masterTaps;
+
+    // finder
+    juce::TableListBox table { "Tracks", this };
+    juce::TextButton folderButton { "Folder..." }, fitsAButton { "Fits A" }, fitsBButton { "Fits B" },
+                     toA { "Load to A" }, toB { "Load to B" };
+    juce::TextEditor search;
+    juce::Label status;
+    std::vector<TrackLibrary::Entry> shown;
+    int fits = fitsOff, sortCol = 0, seenChanges = -1;
+    bool sortForwards = true;
+    std::unique_ptr<juce::FileChooser> chooser;
+    juce::Rectangle<int> mixerArea, finderArea;
+};

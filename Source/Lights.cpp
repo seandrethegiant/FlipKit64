@@ -66,7 +66,66 @@ namespace Lights
         return f;
     }
 
+    RGB stemColour (int stem)
+    {
+        switch (stem)
+        {
+            case 0:  return rgb (127, 24, 8);     // drums: red
+            case 1:  return rgb (10, 40, 127);    // bass: blue
+            case 2:  return rgb (90, 110, 100);   // other: white
+            case 3:  return rgb (120, 10, 110);   // vocals: magenta
+            case 4:  return rgb (10, 120, 30);    // guitar: green
+            default: return rgb (127, 100, 0);    // piano: yellow
+        }
+    }
+
+    static Frame renderBase (const Inputs& in);
+
+    // Decks tab: the deck controls over the top three rows
     Frame render (const Inputs& in)
+    {
+        auto f = renderBase (in);
+        if (! in.decks || in.recording > 0) return f;
+        static const int rowStems[2][4] = { { 0, 1, 3, 2 }, { 4, 5, -1, -1 } };   // drums bass vocals other / guitar piano
+        for (int pad = 0; pad < 3 * PadLayout::cols; ++pad)
+        {
+            const int row = pad / PadLayout::cols, col = pad % PadLayout::cols;
+            const auto& d = in.deck[col < 4 ? 0 : 1];
+            const int c = col % 4;
+            RGB out;
+            if (d.live)
+            {
+                if (row < 2)
+                {
+                    const int s = rowStems[row][c];
+                    if (! d.stems) out = {};                                     // no stems yet: dark
+                    else if (s >= 0) out = d.stemOn[s] ? stemColour (s) : scale (stemColour (s), 0.06f);
+                    else
+                    {
+                        const bool instrumental = ! d.stemOn[3] && d.stemOn[0] && d.stemOn[1] && d.stemOn[2] && d.stemOn[4] && d.stemOn[5];
+                        const bool acapella = d.stemOn[3] && ! d.stemOn[0] && ! d.stemOn[1] && ! d.stemOn[2] && ! d.stemOn[4] && ! d.stemOn[5];
+                        out = c == 2 ? (instrumental ? rgb (0, 110, 120) : rgb (0, 14, 16))
+                                     : (acapella ? stemColour (3) : scale (stemColour (3), 0.12f));
+                    }
+                }
+                else
+                {
+                    switch (c)
+                    {
+                        case 0:  out = d.playing ? rgb (0, 127, 20) : rgb (0, 18, 3); break;
+                        case 1:  out = scale (orange, 0.35f); break;
+                        case 2:  out = d.sync ? rgb (0, 60, 127) : rgb (0, 8, 18); break;
+                        default: out = d.keylock ? rgb (70, 0, 127) : rgb (10, 0, 18); break;
+                    }
+                }
+            }
+            if (in.flash[pad] > 0.01f) out = mix (out, white, jlimit (0.0f, 1.0f, in.flash[pad]) * 0.6f);
+            f[(size_t) ledForPad (pad)] = out;
+        }
+        return f;
+    }
+
+    static Frame renderBase (const Inputs& in)
     {
         if (in.recording > 0) return renderRecording (in);
         Frame f {};
@@ -255,6 +314,16 @@ Lights::Inputs PadLights::gather()
             in.tapping = si.tapping;
             in.tapProgress = si.tapProgress;
         }
+    }
+    in.decks = proc.decksView.load();
+    for (int d = 0; d < 2 && in.decks; ++d)
+    {
+        auto& dk = proc.decks.deck[d];
+        auto& o = in.deck[d];
+        o.live = dk.live.load();
+        o.stems = dk.stemsLive.load();
+        for (int s = 0; s < Decks::numStems; ++s) o.stemOn[s] = dk.stemOn[s].load();
+        o.playing = dk.playing.load(); o.sync = dk.sync.load(); o.keylock = dk.keylock.load();
     }
     return in;
 }

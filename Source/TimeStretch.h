@@ -38,12 +38,12 @@ namespace TimeStretch
         bool ready() const { return ! slots.empty(); }
 
         // Message thread, before audio runs: allocate and warm up so process() never allocates.
-        void prepare (double sr)
+        void prepare (double sr, int count = numSlots)
         {
-            if (ready() && sampleRate == sr) return;
+            if (ready() && sampleRate == sr && (int) slots.size() == count) return;
             sampleRate = sr;
             slots.clear();
-            for (int i = 0; i < numSlots; ++i)
+            for (int i = 0; i < count; ++i)
             {
                 auto st = std::make_unique<Stretcher> (1234 + i);
                 st->presetCheaper (2, (float) sr);

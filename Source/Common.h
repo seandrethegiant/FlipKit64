@@ -53,11 +53,16 @@ struct EditorContext
     virtual void padLightsChanged (bool) {}
     virtual void stopAllRequested() { getProc().stopAllSounds(); }
     virtual void splitStemsRequested (const SamplePtr&) {}      // "Split stems..." on a loaded sample (needs FLIPKIT_STEMS)
+    // Split a sample into stems, then hand over the six files (drums, bass, other, vocals, guitar, piano).
+    // Returns false when this build can't split stems.
+    virtual bool splitStemsThen (const SamplePtr&, std::function<void (const juce::Array<juce::File>&)>) { return false; }
     virtual void easyLayoutChanged (int) {}
     virtual void transportButtonsChanged() {}
     virtual void velocityModeChanged (int) {}
     virtual void learnPadNotes (int /*firstPad*/, bool /*inOrder*/) {}   // MIDI learn: teach pad notes from any controller
     virtual void padNotesChanged() {}                 // pad notes changed (reset or taught): save them
+    virtual void learnScratchControl (int /*PadRomplerProcessor::ScratchLearn*/) {}   // teach the platter or Cut
+    virtual void scratchControlsChanged() {}          // platter / Cut / sensitivity changed: save them
     virtual void midiLogChanged (bool) {}             // troubleshooting log on/off
     virtual juce::File midiLogFile() const { return {}; }       // a TempoPAD button was taught: save it
     static constexpr const char* dragId = "PadRomplerFiles";

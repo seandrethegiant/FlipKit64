@@ -71,6 +71,42 @@ void PadRomplerProcessor::prepareToPlay (double sampleRate, int blockSize)
     inputCopy.setSize (2, jmax (blockSize, 8192));
     for (auto& v : voices) { v.active = false; v.sample.reset(); v.stretch = {}; }
     stretchPool.prepare (hostRate);
+    auto coef = [this] (double ms) { return (float) (1.0 - std::exp (-1.0 / (ms * 0.001 * hostRate))); };
+    scratchHandCoef = coef (Scratch::handSmoothMs);
+    scratchMotorCoef = coef (Scratch::motorMs);
+    scratchCutCoef = coef (0.7);                                  // Cut: fast, but no click
+    scratchDcR = (float) (1.0 - MathConstants<double>::twoPi * 8.0 / hostRate);   // DC blocker at ~8 Hz
+    decks.prepare (hostRate);
+}
+
+SamplePtr PadRomplerProcessor::readTrack (const File& file)
+{
+    std::unique_ptr<AudioFormatReader> reader (formats.createReaderFor (file));
+    if (reader == nullptr) return {};
+    const int len = (int) jmin (reader->lengthInSamples, (int64) (reader->sampleRate * 720.0));   // 12 minutes at most
+    if (len <= 0) return {};
+    auto data = std::make_shared<SampleData>();
+    data->file = file;
+    data->sampleRate = reader->sampleRate;
+    data->audio.setSize (2, len);
+    reader->read (&data->audio, 0, len, 0, true, true);
+    if (reader->numChannels == 1) data->audio.copyFrom (1, 0, data->audio, 0, 0, len);
+    return data;
+}
+
+bool PadRomplerProcessor::loadDeck (int d, const File& file)
+{
+    if (! isPositiveAndBelow (d, Decks::numDecks)) return false;
+    auto s = readTrack (file);
+    if (s == nullptr) return false;
+    decks.deck[d].setTrack (s);
+    return true;
+}
+
+void PadRomplerProcessor::scratchMove (double seconds)
+{
+    auto cur = scratchUiMove.load();
+    while (! scratchUiMove.compare_exchange_weak (cur, cur + seconds)) {}
 }
 
 File PadRomplerProcessor::recordingsFolder()
@@ -421,6 +457,7 @@ bool PadRomplerProcessor::setMidiOutDevice (const String& deviceName)
 void PadRomplerProcessor::timerCallback()
 {
     drainKeyRecordings();
+    decks.collectGarbage();
     if (midiOutPending.exchange (false))
     {
         String want;
@@ -531,7 +568,7 @@ PadRomplerProcessor::Voice* PadRomplerProcessor::startVoice (const SamplePtr& s,
     for (auto& v : voices)
     {
         if (! v.active || v.releasing || keysTrack >= 0) continue;
-        if ((ps.mono && v.pad == padIndex && padIndex >= 0)
+        if (((ps.mono || ps.play == PlayMode::Scratch) && v.pad == padIndex && padIndex >= 0)   // one record per Scratch pad
              || (ps.choke > 0 && v.choke == ps.choke && v.pad != padIndex))
             v.release (hostRate);
     }
@@ -574,11 +611,21 @@ PadRomplerProcessor::Voice* PadRomplerProcessor::startVoice (const SamplePtr& s,
     v->pad = padIndex;
     v->choke = keysTrack >= 0 ? 0 : ps.choke;
 
+    // Scratch pads: a record on the platter, started from its cue at normal speed (tape-style, no stretch)
+    v->scratch = ps.play == PlayMode::Scratch && keysTrack < 0 && padIndex >= 0;
+    v->hand = false;
+    v->motor = v->step * (ps.reverse ? -1.0 : 1.0);
+    v->rate = v->motor;
+    v->target = v->h1 = v->h2 = v->pos;
+    v->targetInc = 0.0; v->targetLeft = 0; v->idle = 0.0;
+    v->cutAmp = scratchCutTarget;
+    for (int c = 0; c < 2; ++c) v->dcX[c] = v->dcY[c] = 0.0f;
+
     // time stretch: needs a free engine, otherwise this hit just plays tape-style
     v->stretch = {};
     v->stretchManual = ps.stretch;
     v->stretchSrcBpm = ps.stretchSync ? ps.srcBpm : 0.0f;
-    if (ps.stretchOn && stretchPool.ready())
+    if (ps.stretchOn && stretchPool.ready() && ! v->scratch)
     {
         int slot = -1;
         for (int k = 0; k < TimeStretch::numSlots && slot < 0; ++k)
@@ -605,7 +652,8 @@ PadRomplerProcessor::Voice* PadRomplerProcessor::startVoice (const SamplePtr& s,
         v->kR = envCurveK (ps.curveR);
         v->decInc = 1.0 / (jmax (1.0f, ps.decayMs) * perMs);
         v->relInc = 1.0 / (jmax (1.0f, ps.releaseMs) * perMs);
-        if (ps.attackMs > 0.5f)              { v->env = 0.0f; v->beginSegment (Voice::stAttack, 0.0f, 1.0f, envCurveK (ps.curveA), 1.0 / (ps.attackMs * perMs)); }
+        if (v->scratch)                      { v->env = 1.0f; v->stage = Voice::stSustain; }   // the hand shapes it
+        else if (ps.attackMs > 0.5f)         { v->env = 0.0f; v->beginSegment (Voice::stAttack, 0.0f, 1.0f, envCurveK (ps.curveA), 1.0 / (ps.attackMs * perMs)); }
         else if (v->sustainLvl < 0.9999f)    { v->env = 1.0f; v->beginSegment (Voice::stDecay, 1.0f, v->sustainLvl, v->kD, v->decInc); }
         else                                 { v->env = 1.0f; v->stage = Voice::stSustain; }
     }
@@ -664,6 +712,7 @@ void PadRomplerProcessor::handleHit (int padIndex, float velocity, int64 gate)
     }
     // Hold pads: a given gate (sequencer steps, auditions) or held until the pad is let go; others play out
     gate = pad->play != PlayMode::Hold ? 0 : (gate == 0 ? -1 : gate);
+    if (pad->play == PlayMode::Scratch) scratchDeck = padIndex;      // the platter now moves this record
     const int which = chooseLayer (padIndex, *pad, velocity);
     const float vcurve = velocity * velocity * 0.7f + velocity * 0.3f;   // gentle curve
     startVoice (pad->layers[(size_t) which], pad.get(), pad->gain * vcurve, padIndex, pad->start, pad->end, -1, 0.0, gate);
@@ -774,6 +823,7 @@ void PadRomplerProcessor::renderVoices (AudioBuffer<float>& buffer, int start, i
                 }
             }
         } logAfter { *this, v, v.releasing };
+        if (v.scratch) { renderScratch (v, L, R, count); continue; }
         const auto& a = v.sample->audio;
         const float* sl = a.getReadPointer (0);
         const float* sr = a.getReadPointer (1);
@@ -861,6 +911,270 @@ void PadRomplerProcessor::renderVoices (AudioBuffer<float>& buffer, int start, i
                 if (! stretched) v.pos += v.reverse ? -v.step : v.step;
             }
         }
+    }
+}
+
+// ------------------------------------------------------------------------------- decks from the pads
+
+bool PadRomplerProcessor::deckPad (int pad)
+{
+    const int row = pad / PadLayout::cols, col = pad % PadLayout::cols;
+    if (row >= deckPadRows) return false;
+    auto& d = decks.deck[col < 4 ? 0 : 1];
+    const int c = col % 4;
+    hitCounter[pad].fetch_add (1, std::memory_order_relaxed);     // the pad flashes
+    if (! d.live.load()) return true;
+    using namespace Decks;
+    auto only = [&d] (std::initializer_list<int> on)                // these stems on, the rest muted; again: all back on
+    {
+        bool already = true;
+        for (int s = 0; s < numStems; ++s)
+        {
+            const bool want = std::find (on.begin(), on.end(), s) != on.end();
+            if (d.stemOn[s].load() != want) already = false;
+        }
+        for (int s = 0; s < numStems; ++s)
+            d.stemOn[s] = already || std::find (on.begin(), on.end(), s) != on.end();
+    };
+    auto toggle = [&d] (int s) { d.stemOn[s] = ! d.stemOn[s].load(); };
+    switch (row * 4 + c)
+    {
+        case 0: toggle (drums); break;
+        case 1: toggle (bass); break;
+        case 2: toggle (vocals); break;
+        case 3: toggle (other); break;
+        case 4: toggle (guitar); break;
+        case 5: toggle (piano); break;
+        case 6: only ({ drums, bass, other, guitar, piano }); break;   // instrumental
+        case 7: only ({ vocals }); break;                               // acapella
+        case 8: d.playing = ! d.playing.load(); break;
+        case 9:                                                         // cue
+            if (d.playing.load()) { d.playing = false; d.seekReq = d.cue.load(); }
+            else
+            {
+                const double t = decks.quantize.load() ? Grid::nearestBeat (d.posSec.load(), d.bpm.load(), d.beatOffset.load()) : d.posSec.load();
+                d.cue = jmax (0.0, t);
+                d.seekReq = d.cue.load();
+            }
+            break;
+        case 10: if (d.bpm.load() >= 20.0 || d.sync.load()) d.sync = ! d.sync.load(); break;
+        case 11: d.keylock = ! d.keylock.load(); break;
+        default: break;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------------------- scratch
+
+PadRomplerProcessor::Voice* PadRomplerProcessor::deckVoice()
+{
+    const int deck = scratchDeck.load();
+    Voice* best = nullptr;
+    for (auto& v : voices)
+        if (v.active && v.scratch && ! v.releasing && v.pad == deck && (best == nullptr || v.startedAt > best->startedAt))
+            best = &v;
+    return best;
+}
+
+// A learned platter or Cut control, or one being taught. Returns true when the message was used here.
+bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
+{
+    const bool bend = msg.isPitchWheel();
+    const bool cc = msg.isController() && msg.getControllerNumber() < 120;   // not the channel-mode messages
+    const bool noteOn = msg.isNoteOn(), noteOff = msg.isNoteOff();
+    if (! (bend || cc || noteOn || noteOff)) return false;
+    const int ch = msg.getChannel();
+    const int number = cc ? msg.getControllerNumber() : (bend ? 0 : msg.getNoteNumber());
+
+    const int learn = scratchLearn.load();
+    if (learn != learnNone)
+    {
+        if (learn == learnCut && (cc || noteOn))
+            scratchCutMsg = Scratch::code (cc ? Scratch::cutCC : Scratch::cutNote, ch, number);
+        else if (learn == learnPlatter && (cc || bend))
+            scratchPlatterMsg = Scratch::code (bend ? Scratch::platterBend : Scratch::platterCC, ch, number);
+        else if (learn == learnPlatterJog && cc)
+        {   // endless encoders send small steps either side of 64, or of 0 (two's complement)
+            const int v = msg.getControllerValue();
+            scratchPlatterMsg = Scratch::code (v >= 40 && v <= 88 ? Scratch::platterRelative64 : Scratch::platterRelative, ch, number);
+        }
+        else return noteOff;                                  // something else: ignore it (let go of a pad, etc.)
+        scratchLearn = learnNone;
+        scratchLastAbs = -1;
+        scratchLearned.fetch_add (1);
+        return true;
+    }
+
+    if (const int pm = scratchPlatterMsg.load(); pm != 0)
+    {
+        const int type = pm >> 16, pch = (pm >> 8) & 0xFF, pnum = pm & 0x7F;
+        const bool match = (pch == 0 || pch == ch)
+                            && ((type == Scratch::platterBend && bend) || (type != Scratch::platterBend && cc && number == pnum));
+        if (match)
+        {
+            const double sens = scratchSensitivity.load();
+            double move = 0.0;
+            bool letGo = false;
+            if (type == Scratch::platterRelative || type == Scratch::platterRelative64)
+            {
+                const int v = msg.getControllerValue();
+                const int ticks = type == Scratch::platterRelative64 ? v - 64 : (v < 64 ? v : v - 128);
+                move = ticks * Scratch::tickSeconds * sens;
+            }
+            else
+            {
+                const int range = bend ? 16383 : 127;
+                const int v = bend ? msg.getPitchWheelValue() : msg.getControllerValue();
+                if (bend && v == 8192 && scratchLastAbs >= 0 && std::abs (v - scratchLastAbs) > range / 8)
+                {   // a touch strip springing back to the middle: the finger came off
+                    letGo = true;
+                    scratchLastAbs = -1;
+                }
+                else if (scratchLastAbs < 0 || std::abs (v - scratchLastAbs) > range / 4)
+                    scratchLastAbs = v;                       // finger put down somewhere new: grab, don't jump
+                else
+                {
+                    move = (v - scratchLastAbs) / (double) range * Scratch::midiSpan * sens;
+                    scratchLastAbs = v;
+                }
+            }
+            if (letGo) scratchMidiHandUntil = 0;
+            else
+            {
+                scratchMidiMove += move;
+                scratchMidiHandUntil = sampleClock + pos + (int64) (Scratch::midiLetGoMs * 0.001 * hostRate);
+            }
+            return true;
+        }
+    }
+
+    if (const int cm = scratchCutMsg.load(); cm != 0)
+    {
+        const int type = cm >> 16, cch = (cm >> 8) & 0xFF, cnum = cm & 0x7F;
+        if (cch == 0 || cch == ch)
+        {
+            if (type == Scratch::cutCC && cc && number == cnum) { scratchFader = Scratch::faderGain (msg.getControllerValue()); return true; }
+            if (type == Scratch::cutNote && (noteOn || noteOff) && number == cnum) { scratchCutNote = noteOn; return true; }
+        }
+    }
+    return false;
+}
+
+// Once per block, before rendering: who holds the deck's record, where it's being moved to, and the Cut.
+void PadRomplerProcessor::scratchBlock (int numSamples)
+{
+    const bool midiHand = scratchMidiHandUntil > sampleClock - numSamples;
+    const bool toDeck = decks.focus.load() >= 0;          // the Decks tab has a deck in focus: the learned platter is its
+    deckMidiMove = toDeck ? scratchMidiMove : 0.0;
+    deckMidiHand = toDeck && midiHand;
+    const double move = scratchUiMove.exchange (0.0) + (toDeck ? 0.0 : scratchMidiMove);
+    scratchMidiMove = 0.0;
+    const bool hand = scratchHand.load() || (midiHand && ! toDeck);
+    scratchCutTarget = (scratchCutButton.load() || scratchCutNote) ? 0.0f : scratchFader;
+    scratchCutLevel = scratchCutTarget;
+
+    Voice* v = deckVoice();
+    const int deck = scratchDeck.load();
+    if (v == nullptr && hand && isPositiveAndBelow (deck, PadLayout::numPads))
+    {   // a hand on the platter with nothing playing: put the record on, held at its cue
+        auto pad = std::atomic_load (&pads[deck]);
+        if (pad != nullptr && ! pad->layers.empty() && pad->play == PlayMode::Scratch)
+        {
+            const auto& layer = pad->layers[(size_t) jlimit (0, (int) pad->layers.size() - 1, rrIndex[deck] % (int) pad->layers.size())];
+            v = startVoice (layer, pad.get(), pad->gain * 0.8f, deck, pad->start, pad->end);
+            if (v != nullptr) v->rate = 0.0;
+        }
+    }
+    if (v == nullptr) { scratchLive = false; return; }
+
+    const double sr = v->sample->sampleRate;
+    const double lo = v->regionStart, hi = v->regionEnd - 1.0;
+    const double dir = v->motor < 0.0 ? -1.0 : 1.0;           // a reversed pad: forwards on the platter = backwards in the file
+    if (hand && ! v->hand)
+    {   // grab it: the hand catches the record moving and slows it to a stop (no instant halt, no click)
+        const double lag = v->rate * (1.0 - scratchHandCoef) / scratchHandCoef;   // how far each smoothing stage trails
+        v->hand = true; v->h2 = v->pos; v->h1 = jlimit (lo, hi, v->pos + lag); v->target = jlimit (lo, hi, v->pos + 2.0 * lag);
+        v->targetLeft = 0; v->idle = 0.0;
+    }
+    else if (! hand && v->hand) { v->hand = false; v->targetLeft = 0; }   // let go: it carries on at the hand's speed, then the motor's
+    if (v->hand)
+    {
+        v->target = jlimit (lo, hi, v->target + v->targetInc * v->targetLeft);   // finish the last block's glide
+        const double to = jlimit (lo, hi, v->target + move * sr * dir);
+        v->targetInc = (to - v->target) / jmax (1, numSamples);
+        v->targetLeft = numSamples;
+    }
+    scratchLive = true;
+    scratchPosSec = (dir > 0.0 ? v->pos - lo : hi - v->pos) / sr;
+    scratchLenSec = (hi - lo) / sr;
+}
+
+static inline float hermite (const float* d, int n, double pos)
+{
+    const int i = (int) pos;
+    const float t = (float) (pos - i);
+    const float xm1 = d[jmax (i - 1, 0)], x0 = d[i], x1 = d[jmin (i + 1, n - 1)], x2 = d[jmin (i + 2, n - 1)];
+    const float c1 = 0.5f * (x1 - xm1);
+    const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+    const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+    return ((c3 * t + c2) * t + c1) * t + x0;
+}
+
+// A record under the hand or the motor: any speed, either direction, with Cut.
+void PadRomplerProcessor::renderScratch (Voice& v, float* L, float* R, int count)
+{
+    const auto& a = v.sample->audio;
+    const int n = a.getNumSamples();
+    const float* sl = a.getReadPointer (0);
+    const float* sr = a.getReadPointer (1);
+    const double lo = v.regionStart, hi = v.regionEnd - 1.0;
+    constexpr double edgeFade = 48.0;                          // source samples: no click at the cue or the end
+    const double idleStep = 1.0 / hostRate;
+
+    for (int i = 0; i < count; ++i)
+    {
+        const double prev = v.pos;
+        if (v.hand)
+        {
+            if (v.targetLeft > 0) { v.target += v.targetInc; --v.targetLeft; }
+            v.h1 += (v.target - v.h1) * scratchHandCoef;
+            v.h2 += (v.h1 - v.h2) * scratchHandCoef;
+            v.pos = jlimit (lo, hi, v.h2);
+            v.rate = v.pos - prev;
+        }
+        else
+        {
+            v.rate += (v.motor - v.rate) * scratchMotorCoef;
+            v.pos = jlimit (lo, hi, v.pos + v.rate);
+            const bool parked = (v.pos <= lo && v.rate <= 0.0) || (v.pos >= hi && v.rate >= 0.0);
+            v.idle = parked ? v.idle + idleStep : 0.0;
+            if (v.idle > Scratch::idleStopSec) { v.active = false; break; }
+        }
+
+        float x[2] = { hermite (sl, n, v.pos), hermite (sr, n, v.pos) };
+        for (int c = 0; c < 2; ++c)                            // DC blocker: a record standing still makes no sound
+        {
+            const float y = x[c] - v.dcX[c] + scratchDcR * v.dcY[c];
+            v.dcX[c] = x[c]; v.dcY[c] = y; x[c] = y;
+        }
+        if (v.filterOn)
+            for (int c = 0; c < 2; ++c)
+            {
+                const float v3 = x[c] - v.ic2[c];
+                const float v1 = v.fa1 * v.ic1[c] + v.fa2 * v3;
+                const float v2 = v.ic2[c] + v.fa2 * v.ic1[c] + v.fa3 * v3;
+                v.ic1[c] = 2.0f * v1 - v.ic1[c];
+                v.ic2[c] = 2.0f * v2 - v.ic2[c];
+                x[c] = v2;
+            }
+
+        if (v.releasing) { v.env *= v.releaseCoef; if (v.env < 1.0e-4f) { v.active = false; break; } }
+        v.cutAmp += (scratchCutTarget - v.cutAmp) * scratchCutCoef;
+        const double edge = jmin (v.pos - lo, hi - v.pos);
+        const float fade = edge < edgeFade ? (float) (edge / edgeFade) : 1.0f;
+        const float g = v.env * v.cutAmp * fade;
+        L[i] += x[0] * v.gainL * g;
+        R[i] += x[1] * v.gainR * g;
     }
 }
 
@@ -1356,6 +1670,7 @@ void PadRomplerProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& 
                 }
                 const int pad = defaultNoteToPad[36 + (b & 0x3F)];
                 if (pad < 0) continue;
+                if (decksView.load() && deckPad (pad)) continue;  // Decks tab: the top rows are deck controls
                 if (samplerView.load())                           // Sampler tab: chop with the pads
                 {
                     if (tapActive) playPad (pad, 0.8f, pos);      // tap chop: the hit marks a chop point
@@ -1391,6 +1706,7 @@ void PadRomplerProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& 
         }
         if (msg.isMidiStart() || msg.isMidiContinue()) { transportAction (tbPlay, hostIsPlaying); continue; }
         if (msg.isMidiStop()) { transportAction (tbStop, hostIsPlaying); continue; }
+        if (scratchMidi (msg, pos)) continue;                 // the platter or Cut (learned), or teaching them
         if (msg.isNoteOn())                                   // MIDI learn: this note now plays the pad being taught
         {
             const int lp = padLearn.load();
@@ -1436,6 +1752,7 @@ void PadRomplerProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& 
         {
             const int pad = noteToPad[msg.getNoteNumber()];
             if (pad < 0 && keysTrackIn < 0) continue;
+            if (pad >= 0 && decksView.load() && deckPad (pad)) continue;   // Decks tab: the top rows are deck controls
             if (padModes && msg.getChannel() == 3)               // TempoPAD User mode
             {
                 ctrlMode = ctrlSteps;
@@ -1529,6 +1846,8 @@ void PadRomplerProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& 
     else
         for (auto& k : keysStep) k = -1;
 
+    scratchBlock (numSamples);
+
     // sort by position (small lists: insertion sort)
     for (int i = 1; i < numHits; ++i)
         for (int j = i; j > 0 && hits[j].pos < hits[j - 1].pos; --j)
@@ -1615,6 +1934,10 @@ void PadRomplerProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& 
     // Clearing a finished voice's shared_ptr only decrements (the cache always holds another
     // reference), so this never frees memory on the audio thread.
     for (auto& v : voices) if (! v.active && v.sample != nullptr) v.sample.reset();
+
+    // decks (beats follow LUNA or the sequencer when they play, else the decks keep their own clock)
+    decks.render (buffer.getWritePointer (0), buffer.getWritePointer (1), numSamples, running, ppq0, blockBpm,
+                  deckMidiMove, deckMidiHand, scratchCutTarget);
 
     buffer.applyGain (masterGain.load());
 
@@ -1802,6 +2125,40 @@ std::unique_ptr<XmlElement> PadRomplerProcessor::kitToXml() const
             re->setAttribute ("repeats", (int) song.repeats[i].load());
         }
     }
+    if (decks.anyLive() || decks.deck[0].track() != nullptr || decks.deck[1].track() != nullptr)
+    {
+        auto* de = xml->createNewChildElement ("Decks");
+        de->setAttribute ("crossfader", (double) decks.crossfader.load());
+        de->setAttribute ("scratchCurve", decks.scratchCurve.load());
+        de->setAttribute ("quantize", decks.quantize.load());
+        for (int d = 0; d < Decks::numDecks; ++d)
+        {
+            auto& dk = decks.deck[d];
+            auto* e = de->createNewChildElement ("Deck");
+            e->setAttribute ("index", d);
+            if (auto t = dk.track()) e->setAttribute ("file", t->file.getFullPathName());
+            e->setAttribute ("bpm", dk.bpm.load());
+            e->setAttribute ("beatOffset", dk.beatOffset.load());
+            e->setAttribute ("gridLocked", dk.gridLocked.load());
+            e->setAttribute ("cue", dk.cue.load());
+            e->setAttribute ("pitch", (double) dk.pitch.load());
+            e->setAttribute ("key", dk.key.load());
+            e->setAttribute ("trackKey", dk.trackKey.load());
+            e->setAttribute ("sync", dk.sync.load());
+            e->setAttribute ("keylock", dk.keylock.load());
+            e->setAttribute ("volume", (double) dk.volume.load());
+            e->setAttribute ("filter", (double) dk.filter.load());
+            if (auto st = dk.stems())
+            {
+                StringArray paths;
+                for (auto& s : st->stem) paths.add (s->file.getFullPathName());
+                e->setAttribute ("stems", paths.joinIntoString ("|"));
+                String mutes;
+                for (auto& on : dk.stemOn) mutes << (on.load() ? "1" : "0");
+                e->setAttribute ("stemsOn", mutes);
+            }
+        }
+    }
     return xml;
 }
 
@@ -1810,6 +2167,46 @@ void PadRomplerProcessor::kitFromXml (const XmlElement& xml)
     if (! xml.hasTagName ("FlipKit64Kit") && ! xml.hasTagName ("PadRomplerKit")) return;   // also reads Pad Rompler kits
     if (xml.hasAttribute ("browserRoot")) browserRoot = File (xml.getStringAttribute ("browserRoot"));
     masterGain = (float) xml.getDoubleAttribute ("master", 0.8);
+    if (auto* de = xml.getChildByName ("Decks"))            // kits without decks leave the decks as they are
+    {
+        decks.crossfader = (float) de->getDoubleAttribute ("crossfader", 0.5);
+        decks.scratchCurve = de->getBoolAttribute ("scratchCurve", false);
+        decks.quantize = de->getBoolAttribute ("quantize", true);
+        for (auto* e : de->getChildWithTagNameIterator ("Deck"))
+        {
+            const int d = e->getIntAttribute ("index", -1);
+            if (! isPositiveAndBelow (d, Decks::numDecks)) continue;
+            auto& dk = decks.deck[d];
+            dk.bpm = e->getDoubleAttribute ("bpm", 0.0);
+            dk.beatOffset = e->getDoubleAttribute ("beatOffset", 0.0);
+            dk.gridLocked = e->getBoolAttribute ("gridLocked", false);
+            dk.cue = e->getDoubleAttribute ("cue", 0.0);
+            dk.pitch = (float) e->getDoubleAttribute ("pitch", 0.0);
+            dk.key = e->getIntAttribute ("key", 0);
+            dk.trackKey = e->getIntAttribute ("trackKey", -1);
+            dk.sync = e->getBoolAttribute ("sync", false);
+            dk.keylock = e->getBoolAttribute ("keylock", true);
+            dk.volume = (float) e->getDoubleAttribute ("volume", 0.8);
+            dk.filter = (float) e->getDoubleAttribute ("filter", 0.0);
+            const File f (e->getStringAttribute ("file"));
+            if (f.existsAsFile() && loadDeck (d, f))
+            {
+                const auto paths = StringArray::fromTokens (e->getStringAttribute ("stems"), "|", {});
+                if (paths.size() == Decks::numStems)
+                {
+                    auto set = std::make_shared<Decks::StemSet>();
+                    bool ok = true;
+                    for (int s = 0; s < Decks::numStems && ok; ++s) ok = (set->stem[s] = readTrack (File (paths[s]))) != nullptr;
+                    if (ok)
+                    {
+                        const auto mutes = e->getStringAttribute ("stemsOn", "111111");
+                        for (int s = 0; s < Decks::numStems; ++s) dk.stemOn[s] = mutes[s] != '0';
+                        dk.setStems (set);
+                    }
+                }
+            }
+        }
+    }
 
     for (int i = 0; i < PadLayout::numPads; ++i)
         setPad (i, std::make_shared<const PadState>());
@@ -1849,7 +2246,7 @@ void PadRomplerProcessor::kitFromXml (const XmlElement& xml)
         st->reverse = pe->getBoolAttribute ("reverse", false);
         st->mono = pe->getBoolAttribute ("mono", false);
         st->choke = jlimit (0, 8, pe->getIntAttribute ("choke", 0));
-        st->play = (PlayMode) jlimit (0, 2, pe->getIntAttribute ("play", 0));
+        st->play = (PlayMode) jlimit (0, 3, pe->getIntAttribute ("play", 0));
         for (auto* se : pe->getChildWithTagNameIterator ("Sample"))
             if (auto s = loadSample (File (se->getStringAttribute ("file"))))
                 st->layers.push_back (s);
