@@ -81,11 +81,56 @@ namespace Lights
 
     static Frame renderBase (const Inputs& in);
 
+    // The pad mixer: a fader per column (rows 1-7), the crossfader and the way back on the bottom row
+    Frame renderMixer (const Inputs& in)
+    {
+        Frame f {};
+        const RGB colA = rgb (0, 90, 127), colB = rgb (127, 100, 0), filt = rgb (70, 0, 127);
+        constexpr int rows = 7;
+        for (int col = 0; col < PadLayout::cols; ++col)
+        {
+            const int kind = col % 4;                       // volume, filter, vocals, music
+            const RGB c = kind == 0 ? (col < 4 ? colA : colB) : kind == 1 ? filt : kind == 2 ? stemColour (3) : stemColour (4);
+            const float v = in.mixerValue[col];
+            for (int row = 0; row < rows; ++row)
+            {
+                RGB out;
+                if (kind == 1)
+                {   // filter: out from the middle row
+                    const int lit = (int) std::lround (std::abs (v) * 3.0f);
+                    if (row == 3) out = lit == 0 ? scale (white, 0.25f) : scale (white, 0.08f);
+                    else if (v > 0.0f && row < 3 && row >= 3 - lit) out = row == 3 - lit ? mix (c, white, 0.3f) : c;
+                    else if (v < 0.0f && row > 3 && row <= 3 + lit) out = row == 3 + lit ? mix (c, white, 0.3f) : c;
+                    else out = scale (c, 0.05f);
+                }
+                else
+                {   // a fader: lit from the bottom up to the level, its top pad brightest
+                    const int lit = (int) std::lround (v * rows);
+                    const int fromTop = rows - row;                     // bottom pad = 1
+                    out = fromTop <= lit ? (fromTop == lit ? mix (c, white, 0.3f) : c) : scale (c, 0.05f);
+                }
+                if (in.flash[(size_t) (row * PadLayout::cols + col)] > 0.01f) out = mix (out, white, 0.5f);
+                f[(size_t) ledForPad (row * PadLayout::cols + col)] = out;
+            }
+        }
+        // bottom row: crossfader (7 pads, A ... B) and the way back
+        const int xPos = (int) std::lround (in.crossfader * 6.0f);
+        for (int col = 0; col < 7; ++col)
+        {
+            RGB out = col == xPos ? white : (col < 3 ? scale (colA, 0.12f) : col > 3 ? scale (colB, 0.12f) : scale (white, 0.1f));
+            if (in.flash[(size_t) (7 * PadLayout::cols + col)] > 0.01f) out = mix (out, white, 0.5f);
+            f[(size_t) ledForPad (7 * PadLayout::cols + col)] = out;
+        }
+        f[(size_t) ledForPad (7 * PadLayout::cols + 7)] = rgb (60, 0, 0);   // back to the deck controls
+        return f;
+    }
+
     // Decks tab: the deck controls over the top three rows
     Frame render (const Inputs& in)
     {
         auto f = renderBase (in);
         if (! in.decks || in.recording > 0) return f;
+        if (in.mixer) return renderMixer (in);
         static const int rowStems[2][4] = { { 0, 1, 3, 2 }, { 4, 5, -1, -1 } };   // drums bass vocals other / guitar piano
         for (int pad = 0; pad < 3 * PadLayout::cols; ++pad)
         {
@@ -93,7 +138,8 @@ namespace Lights
             const auto& d = in.deck[col < 4 ? 0 : 1];
             const int c = col % 4;
             RGB out;
-            if (d.live)
+            if (row == 2 && col == 7) out = rgb (90, 90, 90);          // the Pad mixer: always there
+            else if (d.live)
             {
                 if (row < 2)
                 {
@@ -115,7 +161,8 @@ namespace Lights
                         case 0:  out = d.playing ? rgb (0, 127, 20) : rgb (0, 18, 3); break;
                         case 1:  out = scale (orange, 0.35f); break;
                         case 2:  out = d.sync ? rgb (0, 60, 127) : rgb (0, 8, 18); break;
-                        default: out = d.keylock ? rgb (70, 0, 127) : rgb (10, 0, 18); break;
+                        default: out = col == 7 ? rgb (90, 90, 90)                        // the Pad mixer
+                                               : (d.keylock ? rgb (70, 0, 127) : rgb (10, 0, 18)); break;
                     }
                 }
             }
@@ -316,6 +363,9 @@ Lights::Inputs PadLights::gather()
         }
     }
     in.decks = proc.decksView.load();
+    in.mixer = in.decks && proc.mixerView.load();
+    for (int c = 0; c < 8; ++c) in.mixerValue[c] = proc.mixerValue (c);
+    in.crossfader = proc.decks.crossfader.load();
     for (int d = 0; d < 2 && in.decks; ++d)
     {
         auto& dk = proc.decks.deck[d];

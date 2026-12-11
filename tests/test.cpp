@@ -2204,6 +2204,79 @@ int main (int, char** argv)
                        "stem pads: the lights show which stems are on");
                 A.stemOn[Decks::vocals] = true;
             }
+            // ---- the pad mixer
+            {
+                using P = PadRomplerProcessor;
+                auto at = [] (int row, int col) { return row * PadLayout::cols + col; };
+                padNote (at (2, 7));                                 // row 3, far right: into the mixer
+                check (q.mixerView.load(), "pad mixer: the top-right pad of row 3 opens it");
+                A.volume = 0.8f; A.filter = 0.0f;
+                padNote (at (0, P::mixVolA));                        // top of A's volume column: full
+                check (A.volume.load() < 0.95f, "pad mixer: a fader glides rather than jumping");
+                run (0.2);
+                check (std::abs (A.volume.load() - 1.0f) < 1e-4f, "pad mixer: ...and arrives (top pad = full)");
+                padNote (at (6, P::mixVolA)); run (0.2);
+                check (std::abs (A.volume.load() - 1.0f / 7.0f) < 1e-4f, "pad mixer: lowest pad = the lowest level");
+                padNote (at (6, P::mixVolA)); run (0.2);
+                check (A.volume.load() == 0.0f, "pad mixer: the lowest pad again turns it off");
+                padNote (at (0, P::mixFilterA)); run (0.2);
+                const float hp = A.filter.load();
+                padNote (at (6, P::mixFilterA)); run (0.2);
+                const float lp = A.filter.load();
+                padNote (at (3, P::mixFilterA)); run (0.2);
+                check (std::abs (hp - 1.0f) < 1e-4f && std::abs (lp + 1.0f) < 1e-4f && A.filter.load() == 0.0f,
+                       "pad mixer: the filter column is high-pass up, low-pass down, off in the middle");
+                padNote (at (7, 0)); run (0.2);
+                const float xa = q.decks.crossfader.load();
+                padNote (at (7, 6)); run (0.2);
+                check (xa == 0.0f && q.decks.crossfader.load() == 1.0f, "pad mixer: the bottom row is the crossfader");
+                padNote (at (7, 3)); run (0.2);
+                check (std::abs (q.decks.crossfader.load() - 0.5f) < 1e-4f, "pad mixer: its middle pad = the middle");
+
+                // the vocals fader turns the vocal stem down, not off
+                A.volume = 0.8f; q.decks.crossfader = 0.0f;
+                for (auto& on : A.stemOn) on = true;
+                A.playing = true;
+                run (0.5);
+                const auto full = parts (0.4);
+                padNote (at (3, P::mixVocalsA)); run (0.4);           // row 4 of 7: about half
+                const auto half = parts (0.4);
+                const float ratio = (float) (half[Decks::vocals] / full[Decks::vocals]);
+                check (std::abs (ratio - 4.0f / 7.0f) < 0.06f && std::abs (half[Decks::drums] / full[Decks::drums] - 1.0) < 0.1,
+                       "pad mixer: the vocals fader sets the vocal level (" + String (ratio, 2) + "), the rest stays");
+                padNote (at (0, P::mixVocalsA)); run (0.2);
+
+                {   // lights: A's volume column lit to its level, the filter's middle marked, the crossfader's spot white
+                    A.volume = 3.0f / 7.0f; A.filter = 0.0f; q.decks.crossfader = 0.0f;
+                    q.processBlock (b, m);
+                    PadLights pl (q);
+                    const auto fr = Lights::render (pl.gather());
+                    auto lum = [&] (int row, int col) { const auto c = fr[(size_t) Lights::ledForPad (at (row, col))]; return c.r + c.g + c.b; };
+                    check (lum (6, 0) > 60 && lum (4, 0) > 60 && lum (3, 0) < 20 && lum (0, 0) < 20,
+                           "pad mixer lights: a fader column lit from the bottom to its level");
+                    check (lum (3, 1) > lum (2, 1) && lum (7, 0) > 200 && lum (7, 6) < 60, "pad mixer lights: filter middle and crossfader position");
+                    if (auto* dir = std::getenv ("FLIPKIT_SHOTS"))
+                    {   // a picture of the pads: a typical mix
+                        A.volume = 6.0f / 7.0f; A.filter = -2.0f / 3.0f; A.vocalLevel = 1.0f; A.musicLevel = 2.0f / 7.0f;
+                        B.volume = 5.0f / 7.0f; B.filter = 1.0f / 3.0f; B.vocalLevel = 0.0f; B.musicLevel = 1.0f;
+                        q.decks.crossfader = 0.5f;
+                        q.processBlock (b, m);
+                        PadLights pl2 (q);
+                        const auto f2 = Lights::render (pl2.gather());
+                        File out = File (dir).getChildFile ("mixer-pads.txt");
+                        String txt;
+                        for (int pad = 0; pad < 64; ++pad) { const auto c = f2[(size_t) Lights::ledForPad (pad)]; txt << c.r << " " << c.g << " " << c.b << "\n"; }
+                        out.replaceWithText (txt);
+                        A.vocalLevel = 1.0f; A.musicLevel = 1.0f; B.vocalLevel = 1.0f; B.musicLevel = 1.0f;
+                    }
+                }
+                padNote (at (7, 7));
+                check (! q.mixerView.load(), "pad mixer: the bottom-right pad goes back to the deck controls");
+                padNote (at (2, 3));
+                check (! A.keylock.load() && ! B.keylock.load(), "deck pads: row 3 column 4 is keylock for both decks");
+                padNote (at (2, 3));
+                A.volume = 0.8f; B.volume = 0.8f; q.decks.crossfader = 0.0f; A.playing = false;
+            }
             q.decksView = false;
 
             // saved with the project: the stem files and which are muted

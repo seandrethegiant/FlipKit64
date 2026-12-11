@@ -152,7 +152,7 @@ void Engine::renderDeck (Deck& d, int, float* L, float* R, int n, double beat0, 
     // stem gains: a mute fades over a few ms (no click), right at the output
     const float stemCoefStep = 1.0f - (float) std::exp (-(double) sub / (0.004 * hostRate));
     if (stemsChanged)
-        for (int s = 0; s < numStems; ++s) d.stemGain[s] = useStems ? (d.stemOn[s].load() ? 1.0f : 0.0f) : 1.0f;
+        for (int s = 0; s < numStems; ++s) d.stemGain[s] = useStems ? d.stemTarget (s) : 1.0f;
 
     bool restart = false;
     if (const double seek = d.seekReq.exchange (-1.0); seek >= 0.0)
@@ -251,7 +251,7 @@ void Engine::renderDeck (Deck& d, int, float* L, float* R, int n, double beat0, 
         for (int s = 0; s < nsrc; ++s)
         {
             g0s[s] = useStems ? d.stemGain[s] : 1.0f;
-            const float t = useStems ? (d.stemOn[s].load() ? 1.0f : 0.0f) : 1.0f;
+            const float t = useStems ? d.stemTarget (s) : 1.0f;
             d.stemGain[s] += (t - d.stemGain[s]) * stemCoefStep;
             if (std::abs (t - d.stemGain[s]) < 1.0e-4f) d.stemGain[s] = t;
             g1s[s] = useStems ? d.stemGain[s] : 1.0f;

@@ -181,7 +181,8 @@ private:
 
     // mixer
     juce::Slider volume[Decks::numDecks], filter[Decks::numDecks], crossfader;
-    juce::TextButton curveButton { "Smooth" }, masterTap { "TAP" }, masterDown { "-" }, masterUp { "+" }, quantizeButton { "Quantize" };
+    juce::TextButton curveButton { "Smooth" }, masterTap { "TAP" }, masterDown { "-" }, masterUp { "+" }, quantizeButton { "Quantize" },
+                     padMixerButton { "Pad mixer" };
     juce::Label masterLabel, mixLabel;
     Decks::TapTempo masterTaps;
 

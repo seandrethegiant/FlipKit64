@@ -435,6 +435,20 @@ public:
     std::atomic<bool> decksView { false };
     static constexpr int deckPadRows = 3;
     bool deckPad (int pad);                               // a pad press on the Decks tab: true = it was a deck control
+    // (row 3, far right: the Pad mixer; row 3, column 4: keylock for both decks)
+
+    // ---- Pad mixer (Decks tab): the whole TempoPAD becomes a mixer.
+    //   columns 1-8, rows 1-7: A volume, A filter, A vocals, A music, B volume, B filter, B vocals, B music
+    //   row 8: the crossfader across the first 7 pads (A ... B), and the last pad goes back to the deck controls
+    // Press a pad to send a fader to that height; it glides there. Filters light outwards from the middle row (off):
+    // up high-passes, down low-passes. Pressing the lowest pad of a fader that's already there turns it off.
+    std::atomic<bool> mixerView { false };
+    static constexpr int mixerFaderRows = 7;
+    enum MixerColumn { mixVolA = 0, mixFilterA, mixVocalsA, mixMusicA, mixVolB, mixFilterB, mixVocalsB, mixMusicB, mixCross, mixCount };
+    static constexpr double mixerGlideSec = 0.12;
+    float mixerValue (int column) const;                 // now: 0..1 (filters -1..1)
+    static bool mixerBipolar (int column) { return column == mixFilterA || column == mixFilterB; }
+    static float mixerLevelForRow (int column, int row); // what pressing this row of a fader means
     bool loadDeck (int deck, const juce::File& file);     // message thread: reads the whole file (not cached)
     SamplePtr readTrack (const juce::File& file);         // any thread: decode a whole track
 
@@ -636,6 +650,12 @@ private:
     float scratchFader = 1.0f;                   // learned cut fader
     float scratchCutTarget = 1.0f;               // this block's cut (all Scratch voices)
     float scratchCutCoef = 0.0f, scratchHandCoef = 0.0f, scratchMotorCoef = 0.0f, scratchDcR = 0.999f;
+    // pad mixer (audio thread)
+    bool mixerPad (int pad);
+    void mixerGlide (int numSamples);
+    void mixerSet (int column, float v);
+    float mixerTarget[mixCount] {}, mixerStep[mixCount] {};
+    bool mixerMoving[mixCount] {};
     bool scratchMidi (const juce::MidiMessage&, int pos);   // true = the message was a scratch control
     void scratchBlock (int numSamples);          // before rendering: hand, moves and cut for the deck
     Voice* deckVoice();

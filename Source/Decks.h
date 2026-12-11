@@ -137,6 +137,12 @@ namespace Decks
         void move (double seconds);                // editor: the platter turned by this much audio
 
         std::atomic<bool> stemOn[numStems] { true, true, true, true, true, true };   // false = muted
+        std::atomic<float> vocalLevel { 1.0f };    // stem faders (the pad mixer): the vocals...
+        std::atomic<float> musicLevel { 1.0f };    // ...and everything else
+        float stemTarget (int s) const
+        {
+            return stemOn[s].load() ? (s == vocals ? vocalLevel.load() : musicLevel.load()) : 0.0f;
+        }
 
         // ---- the track and its stems (message thread). A new track clears the stems.
         void setTrack (SamplePtr s);

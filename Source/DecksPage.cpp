@@ -784,7 +784,7 @@ DecksPage::DecksPage (EditorContext& c) : ctx (c), proc (c.getProc())
     crossfader.onValueChange = [this] { proc.decks.crossfader = (float) crossfader.getValue(); };
     addAndMakeVisible (crossfader);
 
-    for (auto* b : { &curveButton, &masterTap, &masterDown, &masterUp, &folderButton, &fitsAButton, &fitsBButton, &toA, &toB, &quantizeButton })
+    for (auto* b : { &curveButton, &masterTap, &masterDown, &masterUp, &folderButton, &fitsAButton, &fitsBButton, &toA, &toB, &quantizeButton, &padMixerButton })
     {
         styleButton (*b);
         addAndMakeVisible (b);
@@ -797,6 +797,9 @@ DecksPage::DecksPage (EditorContext& c) : ctx (c), proc (c.getProc())
     };
     curveButton.setButtonText (proc.decks.scratchCurve.load() ? "Scratch" : "Smooth");   // as saved
     quantizeButton.setTooltip ("Cues and clicks on the waveform land on the beat grid");
+    padMixerButton.setTooltip ("Turn the TempoPAD into a mixer: a fader per column (A volume, filter, vocals, music, then B), "
+                               "the crossfader on the bottom row. Also the top-right pad of the third row; the bottom-right pad goes back");
+    padMixerButton.onClick = [this] { proc.mixerView = ! proc.mixerView.load(); padMixerButton.setToggleState (proc.mixerView.load(), dontSendNotification); };
     quantizeButton.setToggleState (proc.decks.quantize.load(), dontSendNotification);
     quantizeButton.onClick = [this] { proc.decks.quantize = ! proc.decks.quantize.load(); quantizeButton.setToggleState (proc.decks.quantize.load(), dontSendNotification); };
     masterTap.setTooltip ("Tap the master tempo (the decks' and the sequencer's)");
@@ -1090,6 +1093,15 @@ void DecksPage::timerCallback()
     masterLabel.setText (String (host ? proc.hostBpm.load() : proc.internalBpm.load(), 1) + " BPM" + (host ? "  (LUNA)" : ""),
                          dontSendNotification);
     masterDown.setEnabled (! host); masterUp.setEnabled (! host); masterTap.setEnabled (! host);
+    // the pad mixer moves these too: follow it (unless the mouse is on them)
+    padMixerButton.setToggleState (proc.mixerView.load(), dontSendNotification);
+    auto follow = [] (Slider& s, double v) { if (! s.isMouseButtonDown() && std::abs (s.getValue() - v) > 1.0e-4) s.setValue (v, dontSendNotification); };
+    for (int i = 0; i < Decks::numDecks; ++i)
+    {
+        follow (volume[i], proc.decks.deck[i].volume.load());
+        follow (filter[i], proc.decks.deck[i].filter.load());
+    }
+    follow (crossfader, proc.decks.crossfader.load());
     // finder
     if (const int ch = library.changes.load(); ch != seenChanges) { seenChanges = ch; refreshList(); }
     const int done = library.progressDone(), total = library.progressTotal();
@@ -1149,7 +1161,9 @@ void DecksPage::resized()
     masterUp.setBounds (mt.removeFromRight (28));
     mt.reduce (4, 0);
     masterTap.setBounds (mt);
-    m.removeFromTop (10);
+    m.removeFromTop (6);
+    padMixerButton.setBounds (m.removeFromTop (24));
+    m.removeFromTop (8);
     auto fl = m.removeFromTop (56);
     filter[0].setBounds (fl.removeFromLeft (fl.getWidth() / 2).withSizeKeepingCentre (44, 44).withY (fl.getY()));
     filter[1].setBounds (fl.withSizeKeepingCentre (44, 44).withY (fl.getY()));

@@ -918,8 +918,17 @@ void PadRomplerProcessor::renderVoices (AudioBuffer<float>& buffer, int start, i
 
 bool PadRomplerProcessor::deckPad (int pad)
 {
+    if (mixerView.load()) return mixerPad (pad);
     const int row = pad / PadLayout::cols, col = pad % PadLayout::cols;
     if (row >= deckPadRows) return false;
+    if (row == 2 && col == 7) { mixerView = true; hitCounter[pad].fetch_add (1, std::memory_order_relaxed); return true; }   // the Pad mixer
+    if (row == 2 && col == 3)
+    {   // keylock, both decks together
+        hitCounter[pad].fetch_add (1, std::memory_order_relaxed);
+        const bool on = ! decks.deck[0].keylock.load();
+        for (auto& dk : decks.deck) dk.keylock = on;
+        return true;
+    }
     auto& d = decks.deck[col < 4 ? 0 : 1];
     const int c = col % 4;
     hitCounter[pad].fetch_add (1, std::memory_order_relaxed);     // the pad flashes
@@ -962,6 +971,95 @@ bool PadRomplerProcessor::deckPad (int pad)
         default: break;
     }
     return true;
+}
+
+// ------------------------------------------------------------------------------- the pad mixer
+
+float PadRomplerProcessor::mixerValue (int c) const
+{
+    auto& A = decks.deck[0];
+    auto& B = decks.deck[1];
+    switch (c)
+    {
+        case mixVolA:    return A.volume.load();
+        case mixFilterA: return A.filter.load();
+        case mixVocalsA: return A.vocalLevel.load();
+        case mixMusicA:  return A.musicLevel.load();
+        case mixVolB:    return B.volume.load();
+        case mixFilterB: return B.filter.load();
+        case mixVocalsB: return B.vocalLevel.load();
+        case mixMusicB:  return B.musicLevel.load();
+        case mixCross:   return decks.crossfader.load();
+        default:         return 0.0f;
+    }
+}
+
+void PadRomplerProcessor::mixerSet (int c, float v)
+{
+    auto& A = decks.deck[0];
+    auto& B = decks.deck[1];
+    switch (c)
+    {
+        case mixVolA:    A.volume = v; break;
+        case mixFilterA: A.filter = v; break;
+        case mixVocalsA: A.vocalLevel = v; break;
+        case mixMusicA:  A.musicLevel = v; break;
+        case mixVolB:    B.volume = v; break;
+        case mixFilterB: B.filter = v; break;
+        case mixVocalsB: B.vocalLevel = v; break;
+        case mixMusicB:  B.musicLevel = v; break;
+        case mixCross:   decks.crossfader = v; break;
+        default: break;
+    }
+}
+
+float PadRomplerProcessor::mixerLevelForRow (int c, int row)
+{
+    if (mixerBipolar (c)) return (float) (3 - row) / 3.0f;               // middle row = off, up = high-pass, down = low-pass
+    return (float) (mixerFaderRows - row) / (float) mixerFaderRows;      // top = full
+}
+
+bool PadRomplerProcessor::mixerPad (int pad)
+{
+    const int row = pad / PadLayout::cols, col = pad % PadLayout::cols;
+    hitCounter[pad].fetch_add (1, std::memory_order_relaxed);
+    int c;
+    float to;
+    if (row == mixerFaderRows)                                           // the bottom row
+    {
+        if (col == PadLayout::cols - 1) { mixerView = false; return true; }   // back to the deck controls
+        c = mixCross;
+        to = (float) col / (float) (PadLayout::cols - 2);
+    }
+    else
+    {
+        c = col;
+        to = mixerLevelForRow (c, row);
+        const float now = mixerValue (c);
+        if (! mixerBipolar (c) && row == mixerFaderRows - 1 && std::abs (now - to) < 0.02f) to = 0.0f;   // lowest pad again: off
+    }
+    mixerTarget[c] = to;
+    const float dist = to - mixerValue (c);
+    mixerStep[c] = (float) (dist / (mixerGlideSec * hostRate));
+    mixerMoving[c] = std::abs (dist) > 1.0e-6f;
+    if (! mixerMoving[c]) mixerSet (c, to);
+    return true;
+}
+
+void PadRomplerProcessor::mixerGlide (int numSamples)
+{
+    for (int c = 0; c < mixCount; ++c)
+    {
+        if (! mixerMoving[c]) continue;
+        const float now = mixerValue (c);
+        float next = now + mixerStep[c] * (float) numSamples;
+        if ((mixerStep[c] > 0.0f && next >= mixerTarget[c]) || (mixerStep[c] < 0.0f && next <= mixerTarget[c]))
+        {
+            next = mixerTarget[c];
+            mixerMoving[c] = false;
+        }
+        mixerSet (c, next);
+    }
 }
 
 // ------------------------------------------------------------------------------- scratch
@@ -1936,6 +2034,7 @@ void PadRomplerProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& 
     for (auto& v : voices) if (! v.active && v.sample != nullptr) v.sample.reset();
 
     // decks (beats follow LUNA or the sequencer when they play, else the decks keep their own clock)
+    mixerGlide (numSamples);
     decks.render (buffer.getWritePointer (0), buffer.getWritePointer (1), numSamples, running, ppq0, blockBpm,
                   deckMidiMove, deckMidiHand, scratchCutTarget);
 
@@ -2148,6 +2247,8 @@ std::unique_ptr<XmlElement> PadRomplerProcessor::kitToXml() const
             e->setAttribute ("keylock", dk.keylock.load());
             e->setAttribute ("volume", (double) dk.volume.load());
             e->setAttribute ("filter", (double) dk.filter.load());
+            e->setAttribute ("vocalLevel", (double) dk.vocalLevel.load());
+            e->setAttribute ("musicLevel", (double) dk.musicLevel.load());
             if (auto st = dk.stems())
             {
                 StringArray paths;
@@ -2188,6 +2289,8 @@ void PadRomplerProcessor::kitFromXml (const XmlElement& xml)
             dk.keylock = e->getBoolAttribute ("keylock", true);
             dk.volume = (float) e->getDoubleAttribute ("volume", 0.8);
             dk.filter = (float) e->getDoubleAttribute ("filter", 0.0);
+            dk.vocalLevel = (float) e->getDoubleAttribute ("vocalLevel", 1.0);
+            dk.musicLevel = (float) e->getDoubleAttribute ("musicLevel", 1.0);
             const File f (e->getStringAttribute ("file"));
             if (f.existsAsFile() && loadDeck (d, f))
             {

@@ -45,6 +45,10 @@ namespace Lights
         struct DeckState { bool live = false, stems = false, stemOn[6] { true, true, true, true, true, true },
                            playing = false, sync = false, keylock = true; };
         DeckState deck[2];
+        // the pad mixer (Decks tab): 8 faders (filters -1..1, the rest 0..1) and the crossfader
+        bool mixer = false;
+        float mixerValue[8] {};
+        float crossfader = 0.5f;
         Inputs() { std::fill (std::begin (slice), std::end (slice), -1); }
     };
 
