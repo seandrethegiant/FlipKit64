@@ -930,9 +930,12 @@ bool PadRomplerProcessor::deckPad (int pad)
         return true;
     }
     auto& d = decks.deck[col < 4 ? 0 : 1];
+    const int deckIndex = col < 4 ? 0 : 1;
     const int c = col % 4;
     hitCounter[pad].fetch_add (1, std::memory_order_relaxed);     // the pad flashes
     if (! d.live.load()) return true;
+    if (row == 3 || row == 4) { decks.hotCue (deckIndex, (row - 3) * 4 + c); return true; }
+    if (row == 5) { decks.loop (deckIndex, loopSizes[c]); return true; }
     using namespace Decks;
     auto only = [&d] (std::initializer_list<int> on)                // these stems on, the rest muted; again: all back on
     {
@@ -2248,6 +2251,11 @@ std::unique_ptr<XmlElement> PadRomplerProcessor::kitToXml() const
             e->setAttribute ("volume", (double) dk.volume.load());
             e->setAttribute ("filter", (double) dk.filter.load());
             e->setAttribute ("vocalLevel", (double) dk.vocalLevel.load());
+            {
+                StringArray cues;
+                for (auto& c : dk.hotCue) cues.add (String (c.load(), 4));
+                e->setAttribute ("hotCues", cues.joinIntoString (","));
+            }
             e->setAttribute ("musicLevel", (double) dk.musicLevel.load());
             if (auto st = dk.stems())
             {
@@ -2290,6 +2298,10 @@ void PadRomplerProcessor::kitFromXml (const XmlElement& xml)
             dk.volume = (float) e->getDoubleAttribute ("volume", 0.8);
             dk.filter = (float) e->getDoubleAttribute ("filter", 0.0);
             dk.vocalLevel = (float) e->getDoubleAttribute ("vocalLevel", 1.0);
+            {
+                const auto cues = StringArray::fromTokens (e->getStringAttribute ("hotCues"), ",", {});
+                for (int c = 0; c < Decks::Deck::numHotCues; ++c) dk.hotCue[c] = c < cues.size() ? cues[c].getDoubleValue() : -1.0;
+            }
             dk.musicLevel = (float) e->getDoubleAttribute ("musicLevel", 1.0);
             const File f (e->getStringAttribute ("file"));
             if (f.existsAsFile() && loadDeck (d, f))

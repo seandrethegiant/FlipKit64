@@ -133,6 +133,13 @@ namespace Decks
         std::atomic<double> cue { 0.0 };           // seconds
         std::atomic<int> trackKey { -1 };          // the track's own key (analysis), for showing and matching
         std::atomic<double> seekReq { -1.0 };      // editor: jump here (seconds), -1 = none
+
+        // hot cues (seconds, -1 = not set) and the loop (seconds; plays from in to out and round again)
+        static constexpr int numHotCues = 8;
+        std::atomic<double> hotCue[numHotCues] { -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0 };
+        std::atomic<bool> looping { false };
+        std::atomic<double> loopIn { 0.0 }, loopOut { 0.0 };
+        std::atomic<int> loopBeats { 0 };          // the loop's length in beats (0 = not a beat loop)
         std::atomic<bool> hand { false };          // editor: the mouse is holding the platter
         void move (double seconds);                // editor: the platter turned by this much audio
 
@@ -197,6 +204,13 @@ namespace Decks
         std::atomic<bool> scratchCurve { false };  // sharp crossfader for cuts
         std::atomic<int> focus { -1 };             // deck the learned platter and Cut move (-1 = the pads)
         std::atomic<bool> quantize { true };       // cues, seeks and jumps land on the beat grid
+
+        // Hot cues and loops (any thread: they only set the deck's atomics)
+        void hotCue (int deck, int index);         // not set: set it here (on the beat with Quantize); set: jump there and play
+        void clearHotCue (int deck, int index);
+        void loop (int deck, int beats);           // a loop of this many beats from here (on the beat); the same size again: off
+        void exitLoop (int deck);
+        double snapped (const Deck&, double seconds) const;   // on the nearest beat, with Quantize
 
         void prepare (double hostRate);            // message thread, before audio
         void collectGarbage();                     // message thread: free tracks the audio thread has let go

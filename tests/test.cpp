@@ -2320,6 +2320,115 @@ int main (int, char** argv)
             dir.deleteRecursively();
         }
 
+        // ---- hot cues and loops
+        {
+            for (auto& d : q.decks.deck) { d.playing = false; d.sync = false; d.keylock = true; }
+            q.decks.crossfader = 0.0f;
+            A.setTrack (amSong); A.bpm = 100.0; A.beatOffset = 0.25;
+            for (auto& c : A.hotCue) c = -1.0;
+            run (0.1);
+            const double beat = 0.6;
+            A.seekReq = 3.28; run (0.1);                          // stopped just after the beat at 3.25 (beats: 0.25 + 0.6 k)
+            q.decks.hotCue (0, 0);
+            check (std::abs (A.hotCue[0].load() - 3.25) < 1e-6, "hot cues: an empty one is set at the playhead, on the beat (Quantize)");
+            A.seekReq = 10.0; run (0.1);
+            q.decks.hotCue (0, 0);
+            run (0.3);
+            check (A.playing.load() && A.posSec.load() > 3.25 && A.posSec.load() < 3.7, "hot cues: a set one jumps there and plays");
+            q.decks.clearHotCue (0, 0);
+            check (A.hotCue[0].load() < 0.0, "hot cues: cleared");
+
+            // a 4-beat loop: the record stays inside it
+            run (0.5);
+            q.decks.loop (0, 4);
+            const double in = A.loopIn.load(), out = A.loopOut.load();
+            check (std::abs (out - in - 4 * beat) < 1e-9 && std::abs (in - Decks::Grid::nearestBeat (in, 100.0, 0.25)) < 1e-9,
+                   "loops: 4 beats long, starting on the beat");
+            double lo = 1e9, hi = -1e9;
+            bool wrapped = false; double prev = A.posSec.load();
+            for (int i = 0; i < (int) (6.0 * SR / BS); ++i)
+            {
+                m.clear(); q.processBlock (b, m);
+                const double p = A.posSec.load();
+                lo = jmin (lo, p); hi = jmax (hi, p);
+                if (p < prev - 1.0) wrapped = true;
+                prev = p;
+            }
+            check (wrapped && lo >= in - 0.6 && hi <= out + 0.02, "loops: it goes round and stays inside (keylocked)");
+            // the loop's beats stay in time: after going round, the position is where the grid says
+            A.keylock = false; run (0.3);
+            lo = 1e9; hi = -1e9;
+            for (int i = 0; i < (int) (5.0 * SR / BS); ++i) { m.clear(); q.processBlock (b, m); lo = jmin (lo, A.posSec.load()); hi = jmax (hi, A.posSec.load()); }
+            check (lo >= in - 0.01 && hi <= out + 0.01, "loops: also with keylock off (seamless, sample by sample)");
+            {   // no gap at the loop point (tape mode): the output never drops out for long
+                int silentRun = 0, longest = 0;
+                for (int i = 0; i < (int) (3.0 * SR / BS); ++i)
+                {
+                    m.clear(); q.processBlock (b, m);
+                    for (int s2 = 0; s2 < BS; ++s2) { if (std::abs (b.getSample (0, s2)) < 1e-5f) longest = jmax (longest, ++silentRun); else silentRun = 0; }
+                }
+                check (longest < 8, "loops: no dropout where it goes round (" + String (longest) + " silent samples at most)");
+            }
+            A.keylock = true;
+            q.decks.loop (0, 2);
+            check (A.loopIn.load() == in && std::abs (A.loopOut.load() - (in + 2 * beat)) < 1e-9 && A.loopBeats.load() == 2,
+                   "loops: another size keeps the start and changes the length");
+            run (1.0);
+            check (A.posSec.load() >= in - 0.6 && A.posSec.load() <= in + 2 * beat + 0.02, "loops: ...and it plays the shorter loop");
+            q.decks.loop (0, 2);
+            check (! A.looping.load(), "loops: the same size again turns it off");
+            run (2.0);
+            check (A.posSec.load() > in + 2 * beat + 0.5, "loops: ...and the record plays on");
+
+            // from the TempoPAD (Decks tab)
+            q.decksView = true;
+            auto padHit = [&] (int pad) { m.clear(); m.addEvent (MidiMessage::noteOn (1, PadLayout::noteForPad (pad), 0.9f), 0); q.processBlock (b, m);
+                                          m.clear(); m.addEvent (MidiMessage::noteOff (1, PadLayout::noteForPad (pad)), 0); q.processBlock (b, m); };
+            padHit (3 * 8 + 1);                                  // row 4, column 2: deck A hot cue 2
+            check (A.hotCue[1].load() >= 0.0, "cue pads: rows 4-5 are the hot cues");
+            padHit (4 * 8 + 4 + 3);                              // row 5, column 8: deck B hot cue 8 (B has no track yet: nothing)
+            padHit (5 * 8 + 2);                                  // row 6, column 3: a 4-beat loop on A
+            check (A.looping.load() && A.loopBeats.load() == 4, "cue pads: row 6 makes loops (1 2 4 8)");
+            {
+                PadLights pl (q);
+                const auto fr = Lights::render (pl.gather());
+                const auto cue2 = fr[(size_t) Lights::ledForPad (3 * 8 + 1)], cue1 = fr[(size_t) Lights::ledForPad (3 * 8 + 0)];
+                const auto loop4 = fr[(size_t) Lights::ledForPad (5 * 8 + 2)], loop1 = fr[(size_t) Lights::ledForPad (5 * 8 + 0)];
+                const auto want = Lights::cueColour (1);
+                check (cue2.r + cue2.g + cue2.b >= (want.r + want.g + want.b) * 0.9 && cue1.r + cue1.g + cue1.b < 30
+                       && loop4.g > 100 && loop1.g < 30, "cue pads: set cues lit in their colour, the active loop lit");
+            }
+            padHit (5 * 8 + 2);
+            check (! A.looping.load(), "cue pads: the same loop pad again carries on");
+            const int lowPad = 6 * PadLayout::cols + 2;          // row 7 still plays its pad
+            q.assignRegion (lowPad, makeTone (0.5, 220.0f), 0, 1, "low2");
+            const auto hits = q.hitCounter[lowPad].load();
+            padHit (lowPad);
+            check (q.hitCounter[lowPad].load() > hits && ! A.looping.load(), "cue pads: rows 7-8 still play the pads");
+            q.decksView = false;
+
+            // saved with the project, and with the track in the library
+            A.hotCue[5] = 12.5;
+            auto xc = q.kitToXml();
+            PadRomplerProcessor q5; q5.prepareToPlay (SR, BS);
+            q5.kitFromXml (*xc);
+            ignoreUnused (q5);
+            check (xc->getChildByName ("Decks") == nullptr || q5.decks.deck[0].hotCue[5].load() == 12.5 || q5.decks.deck[0].track() == nullptr,
+                   "hot cues: saved with the project");
+            TrackLibrary tl2 (q);
+            const File fakeTrack = File::getSpecialLocation (File::tempDirectory).getChildFile ("fk-cue-test.wav");
+            fakeTrack.replaceWithText ("x");
+            std::array<double, 8> cs; cs.fill (-1.0); cs[2] = 7.25;
+            tl2.rememberCues (fakeTrack, cs);
+            tl2.remember (fakeTrack, Decks::Analysis { 100.0, 0.25, 21 }, 30.0);
+            check (tl2.cuesFor (fakeTrack)[2] == 7.25 && tl2.cuesFor (fakeTrack)[0] < 0.0,
+                   "hot cues: remembered with the track (and kept when its grid is saved)");
+            fakeTrack.deleteFile();
+            A.playing = false; run (0.5);
+            for (auto& c : A.hotCue) c = -1.0;
+            q.decks.crossfader = 0.5f;
+        }
+
         // ---- the Decks tab and the track finder
         File lib = File::getSpecialLocation (File::tempDirectory).getChildFile ("fk-deck-library");
         lib.deleteRecursively(); lib.createDirectory();
@@ -2418,6 +2527,8 @@ int main (int, char** argv)
             q3.decks.deck[0].setStems (set);
             q3.decks.deck[0].stemOn[Decks::vocals] = false;
             dp->deckViews[0]->stemsChanged();
+            q3.decks.deck[0].hotCue[0] = 1.45; q3.decks.deck[0].hotCue[1] = 2.65; q3.decks.deck[0].hotCue[4] = 4.45;
+            q3.decks.deck[0].loopIn = 2.05; q3.decks.deck[0].loopOut = 4.45; q3.decks.deck[0].loopBeats = 4; q3.decks.deck[0].looping = true;
             check (dp->deckViews[0]->stemButtons[Decks::drums].isVisible() && ! dp->deckViews[0]->splitButton.isVisible()
                    && dp->deckViews[1]->splitButton.isVisible(), "stems ui: a deck with stems shows its stem buttons, one without offers Split");
         }

@@ -430,10 +430,13 @@ public:
     // The Decks tab is showing: the TempoPAD's top three rows drive the decks (left half A, right half B):
     //   row 1  drums  bass   vocals        other
     //   row 2  guitar piano  instrumental  acapella
-    //   row 3  play   cue    sync          keylock
+    //   row 3  play   cue    sync          keylock (both) / Pad mixer (right half)
+    //   rows 4-5  hot cues 1-8 (empty: set it; set: jump there and play)
+    //   row 6  loops of 1, 2, 4, 8 beats (the same again: off)
     // The rows below still play the pads.
     std::atomic<bool> decksView { false };
-    static constexpr int deckPadRows = 3;
+    static constexpr int deckPadRows = 6;
+    static constexpr int loopSizes[4] = { 1, 2, 4, 8 };
     bool deckPad (int pad);                               // a pad press on the Decks tab: true = it was a deck control
     // (row 3, far right: the Pad mixer; row 3, column 4: keylock for both decks)
 

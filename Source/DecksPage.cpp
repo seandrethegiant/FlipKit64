@@ -90,6 +90,7 @@ void TrackLibrary::remember (const File& f, const Decks::Analysis& a, double sec
     {
         const var old = o->getProperty (f.getFullPathName());
         if (old.hasProperty ("stems")) e->setProperty ("stems", old.getProperty ("stems", var()));
+        if (old.hasProperty ("cues")) e->setProperty ("cues", old.getProperty ("cues", var()));
         o->setProperty (f.getFullPathName(), var (e));
     }
 }
@@ -104,6 +105,29 @@ void TrackLibrary::rememberStems (const File& track, const Array<File>& stems)
     Array<var> paths;
     for (auto& f : stems) paths.add (f.getFullPathName());
     e.getDynamicObject()->setProperty ("stems", paths);
+}
+
+void TrackLibrary::rememberCues (const File& track, const std::array<double, 8>& cues)
+{
+    const ScopedLock sl (lock);
+    auto* o = cache.getDynamicObject();
+    if (o == nullptr) return;
+    var e = o->getProperty (track.getFullPathName());
+    if (! e.isObject()) { e = var (new DynamicObject()); o->setProperty (track.getFullPathName(), e); }
+    Array<var> arr;
+    for (double c : cues) arr.add (c);
+    e.getDynamicObject()->setProperty ("cues", arr);
+}
+
+std::array<double, 8> TrackLibrary::cuesFor (const File& track) const
+{
+    std::array<double, 8> out;
+    out.fill (-1.0);
+    const ScopedLock sl (lock);
+    if (auto* o = cache.getDynamicObject())
+        if (auto* arr = o->getProperty (track.getFullPathName()).getProperty ("cues", var()).getArray())
+            for (int i = 0; i < jmin (8, arr->size()); ++i) out[(size_t) i] = (double) (*arr)[i];
+    return out;
 }
 
 Array<File> TrackLibrary::stemsFor (const File& track) const
@@ -219,6 +243,38 @@ DeckView::DeckView (DecksPage& p, EditorContext& c, int i)
         b.onClick = [this, s] { page.focusDeck (index); deck.stemOn[s] = ! deck.stemOn[s].load(); stemsChanged(); };
         addAndMakeVisible (b);
     }
+    for (int c = 0; c < Decks::Deck::numHotCues; ++c)
+    {
+        auto& b = cueButtons[c];
+        b.setButtonText (String (c + 1));
+        styleButton (b);
+        b.setTooltip ("Hot cue " + String (c + 1) + ": click an empty one to set it here, click again to jump there. Right-click clears it");
+        b.onClick = [this, c] { page.focusDeck (index); proc.decks.hotCue (index, c); cuesChanged(); };
+        b.onClear = [this, c] { proc.decks.clearHotCue (index, c); cuesChanged(); };
+        addAndMakeVisible (b);
+    }
+    static const int loopSizes[4] = { 1, 2, 4, 8 };
+    for (int l = 0; l < 4; ++l)
+    {
+        auto& b = loopButtons[l];
+        b.setButtonText (String (loopSizes[l]));
+        styleButton (b);
+        b.setColour (TextButton::buttonOnColourId, Colour (0xff22aa44));
+        b.setTooltip ("Loop " + String (loopSizes[l]) + (loopSizes[l] == 1 ? " beat" : " beats") + " from here, on the beat. Again: carry on");
+        b.onClick = [this, size = loopSizes[l]]
+        {
+            page.focusDeck (index);
+            if (deck.bpm.load() < 20.0) { say ("Loops need a tempo: TAP along first"); return; }
+            proc.decks.loop (index, size);
+            cuesChanged();
+        };
+        addAndMakeVisible (b);
+    }
+    addAndMakeVisible (loopLabel);
+    styleLabel (loopLabel, 10.5f);
+    loopLabel.setText ("LOOP", dontSendNotification);
+    loopLabel.setFont (Font (10.5f, Font::bold));
+    loopLabel.setJustificationType (Justification::centredRight);
     styleButton (splitButton);
     addAndMakeVisible (splitButton);
     splitButton.setTooltip ("Split this track into drums, bass, vocals, guitar, piano and the rest, so you can mute them (takes a few minutes; remembered with the track)");
@@ -341,6 +397,23 @@ void DeckView::mouseDown (const MouseEvent&)
     page.focusDeck (index);
 }
 
+void DeckView::cuesChanged()
+{
+    for (int c = 0; c < Decks::Deck::numHotCues; ++c)
+    {
+        const double t = deck.hotCue[c].load();
+        shownCues[(size_t) c] = t;
+        const auto col = Lights::cueColour (c);
+        const Colour full (uint8 (col.r * 2), uint8 (col.g * 2), uint8 (col.b * 2));
+        cueButtons[c].setColour (TextButton::buttonColourId, t >= 0.0 ? full.withMultipliedBrightness (0.85f) : panel.brighter (0.06f));
+        cueButtons[c].setColour (TextButton::textColourOffId, t >= 0.0 ? Colours::black : muted);
+    }
+    static const int loopSizes[4] = { 1, 2, 4, 8 };
+    shownLoop = deck.looping.load() ? deck.loopBeats.load() : 0;
+    for (int l = 0; l < 4; ++l) loopButtons[l].setToggleState (shownLoop == loopSizes[l], dontSendNotification);
+    overview.repaint(); zoom.repaint();
+}
+
 void DeckView::stemsChanged()
 {
     const bool has = deck.stems() != nullptr;
@@ -398,6 +471,7 @@ void DeckView::trackChanged()
     pitch.setValue (deck.pitch.load() * 100.0, dontSendNotification);
     refreshButtons();
     stemsChanged();
+    cuesChanged();
     repaint();
 }
 
@@ -489,6 +563,11 @@ void DeckView::tick()
         || keylockButton.getToggleState() != deck.keylock.load()) refreshButtons();
     for (int s = 0; s < Decks::numStems; ++s)
         if (stemButtons[s].getToggleState() != (deck.stems() != nullptr && deck.stemOn[s].load())) { stemsChanged(); break; }
+    {
+        bool changed = (deck.looping.load() ? deck.loopBeats.load() : 0) != shownLoop;
+        for (int c = 0; c < Decks::Deck::numHotCues && ! changed; ++c) changed = deck.hotCue[c].load() != shownCues[(size_t) c];
+        if (changed) cuesChanged();
+    }
     if (Time::getMillisecondCounter() > infoHold) info.setText (infoText(), dontSendNotification);
     if (deck.live.load()) { overview.repaint(); zoom.repaint(); platter.repaint(); }
     repaint (getLocalBounds().removeFromBottom (4));
@@ -592,6 +671,16 @@ void DeckView::resized()
         static const int order[Decks::numStems] = { 0, 1, 3, 2, 4, 5 };   // drums bass vocals other guitar piano (as on the pads)
         for (int i = 0; i < Decks::numStems; ++i) stemButtons[order[i]].setBounds (st.removeFromLeft (w).reduced (1, 0));
     }
+    r.removeFromTop (4);
+    {
+        auto cr = r.removeFromTop (24);
+        auto loops = cr.removeFromRight (4 * 26 + 2);
+        for (int l = 0; l < 4; ++l) loopButtons[l].setBounds (loops.removeFromLeft (26).reduced (1, 0));
+        loopLabel.setBounds (cr.removeFromRight (40));
+        cr.removeFromRight (2);
+        const int w = cr.getWidth() / Decks::Deck::numHotCues;
+        for (int c = 0; c < Decks::Deck::numHotCues; ++c) cueButtons[c].setBounds (cr.removeFromLeft (w).reduced (1, 0));
+    }
     r.removeFromTop (8);
     r.removeFromBottom (6);
 
@@ -663,6 +752,31 @@ void DeckView::Wave::paint (Graphics& g)
         if (mx <= 0.0f) continue;
         g.setColour (! zoomed && ta < pos ? col.withAlpha (0.45f) : col.withAlpha (0.9f));
         g.drawVerticalLine (x, mid - mx * h, mid + mx * h);
+    }
+    // the loop, shaded
+    if (d.looping.load())
+    {
+        const double a = jmax (t0, d.loopIn.load()), b = jmin (t0 + span, d.loopOut.load());
+        if (b > a)
+        {
+            g.setColour (Colour (0xff22aa44).withAlpha (0.22f));
+            g.fillRect (Rectangle<float> ((float) ((a - t0) / span * w), r.getY(), (float) ((b - a) / span * w), r.getHeight()));
+        }
+    }
+    // hot cues: a coloured line with its number
+    for (int c = 0; c < Decks::Deck::numHotCues; ++c)
+    {
+        const double t = d.hotCue[c].load();
+        if (t < 0.0 || t < t0 || t > t0 + span) continue;
+        const float x = (float) ((t - t0) / span * w);
+        const auto lc = Lights::cueColour (c);
+        const Colour col (uint8 (lc.r * 2), uint8 (lc.g * 2), uint8 (lc.b * 2));
+        g.setColour (col);
+        g.fillRect (x - 0.75f, r.getY(), 1.5f, r.getHeight());
+        g.fillRect (x, r.getBottom() - 11.0f, 10.0f, 11.0f);
+        g.setColour (Colours::black);
+        g.setFont (Font (9.5f, Font::bold));
+        g.drawText (String (c + 1), (int) x, (int) r.getBottom() - 11, 10, 11, Justification::centred);
     }
     // cue marker and playhead
     const double cue = d.cue.load();
@@ -980,6 +1094,13 @@ void DecksPage::loadTrack (int d, const File& file)
             dk.beatOffset = a.beatOffset;
             dk.trackKey = a.key;
             dk.gridLocked = locked;
+            {
+                const auto cues = safe->library.cuesFor (file);
+                for (int c = 0; c < Decks::Deck::numHotCues; ++c) dk.hotCue[c] = cues[(size_t) c];
+                safe->savedCues[d] = cues;
+                safe->savedCuesFor[d] = file;
+                safe->proc.decks.exitLoop (d);
+            }
             dk.key = 0;
             dk.cue = 0.0;
             dk.setTrack (s);
@@ -1102,6 +1223,18 @@ void DecksPage::timerCallback()
         follow (filter[i], proc.decks.deck[i].filter.load());
     }
     follow (crossfader, proc.decks.crossfader.load());
+    // hot cues set (from here or the pads) are remembered with the track
+    for (int d = 0; d < Decks::numDecks; ++d)
+    {
+        auto t = proc.decks.deck[d].track();
+        if (t == nullptr) continue;
+        std::array<double, 8> now;
+        for (int c = 0; c < 8; ++c) now[(size_t) c] = proc.decks.deck[d].hotCue[c].load();
+        if (t->file == savedCuesFor[d] && now == savedCues[d]) continue;
+        if (t->file != savedCuesFor[d]) { savedCuesFor[d] = t->file; savedCues[d] = now; continue; }   // just loaded elsewhere
+        savedCues[d] = now;
+        library.rememberCues (t->file, now);
+    }
     // finder
     if (const int ch = library.changes.load(); ch != seenChanges) { seenChanges = ch; refreshList(); }
     const int done = library.progressDone(), total = library.progressTotal();
@@ -1142,7 +1275,7 @@ void DecksPage::paint (Graphics& g)
 void DecksPage::resized()
 {
     auto r = getLocalBounds();
-    auto top = r.removeFromTop (jmin (450, (int) (r.getHeight() * 0.63)));
+    auto top = r.removeFromTop (jmin (480, (int) (r.getHeight() * 0.67)));
     r.removeFromTop (10);
     finderArea = r;
     const int mixW = 150;

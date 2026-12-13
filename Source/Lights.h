@@ -43,7 +43,8 @@ namespace Lights
         // Decks tab: the top rows show the decks (left half A, right half B)
         bool decks = false;
         struct DeckState { bool live = false, stems = false, stemOn[6] { true, true, true, true, true, true },
-                           playing = false, sync = false, keylock = true; };
+                           playing = false, sync = false, keylock = true;
+                           bool cueSet[8] {}; int loopBeats = 0; bool hasTempo = false; };
         DeckState deck[2];
         // the pad mixer (Decks tab): 8 faders (filters -1..1, the rest 0..1) and the crossfader
         bool mixer = false;
@@ -66,6 +67,7 @@ namespace Lights
     };
     Frame render (const Inputs&);
     RGB stemColour (int stem);                              // drums, bass, other, vocals, guitar, piano
+    RGB cueColour (int cue);                                // hot cues 1-8
     int meterRows (float level);                            // input level (linear) -> rows lit, 0..7
 
     // F0 65 (pad R G B)* F7 for the pads that differ from `last` (all pads when `full`), or empty.

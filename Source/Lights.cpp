@@ -81,6 +81,13 @@ namespace Lights
 
     static Frame renderBase (const Inputs& in);
 
+    RGB cueColour (int c)
+    {
+        static const RGB cols[8] = { rgb (127, 10, 10), rgb (127, 50, 0), rgb (120, 110, 0), rgb (10, 120, 20),
+                                     rgb (0, 100, 120), rgb (10, 30, 127), rgb (80, 10, 127), rgb (127, 20, 80) };
+        return cols[c & 7];
+    }
+
     // The pad mixer: a fader per column (rows 1-7), the crossfader and the way back on the bottom row
     Frame renderMixer (const Inputs& in)
     {
@@ -132,13 +139,27 @@ namespace Lights
         if (! in.decks || in.recording > 0) return f;
         if (in.mixer) return renderMixer (in);
         static const int rowStems[2][4] = { { 0, 1, 3, 2 }, { 4, 5, -1, -1 } };   // drums bass vocals other / guitar piano
-        for (int pad = 0; pad < 3 * PadLayout::cols; ++pad)
+        for (int pad = 0; pad < 6 * PadLayout::cols; ++pad)
         {
             const int row = pad / PadLayout::cols, col = pad % PadLayout::cols;
             const auto& d = in.deck[col < 4 ? 0 : 1];
             const int c = col % 4;
             RGB out;
             if (row == 2 && col == 7) out = rgb (90, 90, 90);          // the Pad mixer: always there
+            else if (row >= 3 && d.live)
+            {
+                if (row < 5)
+                {   // hot cues: lit in their colour once set
+                    const int cue = (row - 3) * 4 + c;
+                    out = d.cueSet[cue] ? cueColour (cue) : scale (cueColour (cue), 0.05f);
+                }
+                else
+                {   // loops 1 2 4 8: the active one bright
+                    static const int sizes[4] = { 1, 2, 4, 8 };
+                    out = ! d.hasTempo ? RGB {} : d.loopBeats == sizes[c] ? rgb (20, 127, 40) : rgb (2, 16, 5);
+                }
+            }
+            else if (row >= 3) out = {};
             else if (d.live)
             {
                 if (row < 2)
@@ -374,6 +395,9 @@ Lights::Inputs PadLights::gather()
         o.stems = dk.stemsLive.load();
         for (int s = 0; s < Decks::numStems; ++s) o.stemOn[s] = dk.stemOn[s].load();
         o.playing = dk.playing.load(); o.sync = dk.sync.load(); o.keylock = dk.keylock.load();
+        for (int c = 0; c < 8; ++c) o.cueSet[c] = dk.hotCue[c].load() >= 0.0;
+        o.loopBeats = dk.looping.load() ? dk.loopBeats.load() : 0;
+        o.hasTempo = dk.bpm.load() >= 20.0;
     }
     return in;
 }

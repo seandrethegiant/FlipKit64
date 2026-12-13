@@ -25,6 +25,7 @@ void Deck::setStems (StemsPtr s)
 void Deck::setTrack (SamplePtr s)
 {
     setStems (nullptr);                                  // first, so the old stems never play under the new track
+    looping = false; loopBeats = 0;                      // and no loop from the old one
     if (held != nullptr) retired.push_back (held);
     held = s;
     std::atomic_store (&shared, std::shared_ptr<const SampleData> (s));
@@ -64,6 +65,51 @@ void Engine::prepare (double rate)
         for (auto& c : d.cursors) c = {};
         d.mode = Deck::tape;
     }
+}
+
+// ------------------------------------------------------------------------------- hot cues and loops
+
+double Engine::snapped (const Deck& d, double t) const
+{
+    return quantize.load() ? Grid::nearestBeat (t, d.bpm.load(), d.beatOffset.load()) : t;
+}
+
+void Engine::hotCue (int i, int c)
+{
+    if (! isPositiveAndBelow (i, numDecks) || ! isPositiveAndBelow (c, Deck::numHotCues)) return;
+    auto& d = deck[i];
+    if (! d.live.load()) return;
+    if (d.hotCue[c].load() < 0.0) { d.hotCue[c] = jmax (0.0, snapped (d, d.posSec.load())); return; }
+    d.seekReq = d.hotCue[c].load();
+    d.playing = true;
+}
+
+void Engine::clearHotCue (int i, int c)
+{
+    if (isPositiveAndBelow (i, numDecks) && isPositiveAndBelow (c, Deck::numHotCues)) deck[i].hotCue[c] = -1.0;
+}
+
+void Engine::exitLoop (int i)
+{
+    if (! isPositiveAndBelow (i, numDecks)) return;
+    deck[i].looping = false;
+    deck[i].loopBeats = 0;
+}
+
+void Engine::loop (int i, int beats)
+{
+    if (! isPositiveAndBelow (i, numDecks) || beats <= 0) return;
+    auto& d = deck[i];
+    const double bpm = d.bpm.load();
+    if (! d.live.load() || bpm < 20.0) return;
+    if (d.looping.load() && d.loopBeats.load() == beats) { exitLoop (i); return; }   // the same size again: off
+    const double len = beats * Grid::beatLen (bpm);
+    const double in = d.looping.load() ? d.loopIn.load()                              // another size: same start
+                                       : jmax (0.0, snapped (d, d.posSec.load()));
+    d.loopIn = in;
+    d.loopOut = in + len;
+    d.loopBeats = beats;
+    d.looping = true;
 }
 
 // ------------------------------------------------------------------------------- audio
@@ -244,6 +290,15 @@ void Engine::renderDeck (Deck& d, int, float* L, float* R, int n, double beat0, 
         const double motor = playing ? speed * nudge : 0.0;
         const bool atSpeed = playing && ! hand && std::abs (d.rate - motor) < 0.01 * motor;
         const auto want = (keylock && atSpeed) ? Deck::stretch : Deck::tape;
+        // the loop: going past its end lands back at its start, the same distance in (beats stay in time)
+        const bool looping = d.looping.load() && ! hand && playing;
+        const double loopInF = d.loopIn.load() * srcRate, loopOutF = jmin (last, d.loopOut.load() * srcRate);
+        const double loopLen = loopOutF - loopInF;
+        if (looping && loopLen > 64.0 && d.mode == Deck::stretch && d.pos + motor * m >= loopOutF && ! jump)
+        {
+            jump = true;
+            jumpTo = loopInF + std::fmod (jmax (0.0, d.pos + motor * m - loopInF), loopLen);
+        }
         const bool change = want != d.mode || jump || restart || stemsChanged;
         restart = false; stemsChanged = false;
         // this step's stem gains, from -> to
@@ -315,6 +370,7 @@ void Engine::renderDeck (Deck& d, int, float* L, float* R, int n, double beat0, 
                     d.rate += (motor - d.rate) * c;
                     if (! playing && std::abs (d.rate) < 1.0e-4) d.rate = 0.0;
                     d.pos = jlimit (0.0, last, d.pos + d.rate);
+                    if (looping && loopLen > 64.0 && d.rate > 0.0 && d.pos >= loopOutF) d.pos -= loopLen;   // round the loop
                     if (d.pos >= last && d.rate > 0.0) { d.playing = false; playing = false; d.rate = 0.0; }
                 }
                 float l = 0.0f, r = 0.0f;

@@ -31,6 +31,8 @@ public:
     void remember (const juce::File& f, const Decks::Analysis& a, double seconds, bool gridLocked = false);
     // A track's stems (drums, bass, other, vocals, guitar, piano), once split. Empty if none, or one is missing.
     void rememberStems (const juce::File& track, const juce::Array<juce::File>& stems);
+    void rememberCues (const juce::File& track, const std::array<double, 8>& cues);
+    std::array<double, 8> cuesFor (const juce::File& track) const;      // -1 = not set
     juce::Array<juce::File> stemsFor (const juce::File& track) const;
 
     static Decks::Analysis analyseFile (PadRomplerProcessor& p, const juce::File& f, double& seconds, SamplePtr* keep = nullptr);
@@ -100,6 +102,19 @@ public:
                      lockButton { "Lock" }, jumpBack { "<<" }, jumpForward { ">>" }, jumpSizeButton { "4" },
                      splitButton { "Split stems" };
     juce::TextButton stemButtons[Decks::numStems];     // in the stem splitter's order
+    // hot cues: click to set / jump, right-click to clear
+    struct CueButton : public juce::TextButton
+    {
+        std::function<void()> onClear;
+        void mouseUp (const juce::MouseEvent& e) override
+        {
+            if (e.mods.isPopupMenu()) { if (onClear) onClear(); return; }
+            juce::TextButton::mouseUp (e);
+        }
+    };
+    CueButton cueButtons[Decks::Deck::numHotCues];
+    juce::TextButton loopButtons[4];                   // 1 2 4 8 beats
+    void cuesChanged();                                // hot cues / loop changed (from here or the pads): recolour
     void stemsChanged();                               // stems arrived / went: refresh the row
     juce::Slider pitch;
     int jumpBeats = 4;
@@ -127,7 +142,9 @@ private:
     Decks::Deck& deck;
     Wave overview { *this, false }, zoom { *this, true };
     Platter platter { *this };
-    juce::Label title, info, keyLabel, gridLabel, stemsLabel;
+    juce::Label title, info, keyLabel, gridLabel, stemsLabel, loopLabel;
+    std::array<double, 8> shownCues {};
+    int shownLoop = -1;
     bool splitting = false;
     std::vector<float> peaks;                          // loudest value in each block of `peakBlock` samples
     static constexpr int peakBlock = 256;
@@ -197,4 +214,6 @@ private:
     bool sortForwards = true;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::Rectangle<int> mixerArea, finderArea;
+    std::array<double, 8> savedCues[Decks::numDecks];  // last hot cues remembered with each deck's track
+    juce::File savedCuesFor[Decks::numDecks];
 };
