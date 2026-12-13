@@ -804,6 +804,25 @@ void DeckView::Wave::mouseDown (const MouseEvent& e)
     view.deck.hand = true;
 }
 
+void DeckView::Wave::mouseWheelMove (const MouseEvent& e, const MouseWheelDetails& w)
+{
+    if (view.trackSeconds <= 0.0) return;
+    // down (or right) = later in the song; a wheel mouse: a step per notch; a trackpad: a step per bit of scrolling
+    float d = std::abs (w.deltaX) > std::abs (w.deltaY) ? w.deltaX : -w.deltaY;
+    if (w.isReversed) d = -d;
+    int steps = 0;
+    if (! w.isSmooth) steps = d > 0.0f ? 1 : (d < 0.0f ? -1 : 0);
+    else
+    {
+        wheelSum += d;
+        steps = (int) (wheelSum / 0.15f);
+        wheelSum -= (float) steps * 0.15f;
+    }
+    if (steps == 0) return;
+    view.page.focusDeck (view.index);
+    view.proc.decks.search (view.index, steps * (e.mods.isShiftDown() ? Decks::Grid::beatsPerBar : 1));
+}
+
 void DeckView::Wave::mouseDrag (const MouseEvent& e)
 {
     if (view.trackSeconds <= 0.0) return;
@@ -898,7 +917,7 @@ DecksPage::DecksPage (EditorContext& c) : ctx (c), proc (c.getProc())
     crossfader.onValueChange = [this] { proc.decks.crossfader = (float) crossfader.getValue(); };
     addAndMakeVisible (crossfader);
 
-    for (auto* b : { &curveButton, &masterTap, &masterDown, &masterUp, &folderButton, &fitsAButton, &fitsBButton, &toA, &toB, &quantizeButton, &padMixerButton })
+    for (auto* b : { &curveButton, &masterTap, &masterDown, &masterUp, &folderButton, &fitsAButton, &fitsBButton, &toA, &toB, &quantizeButton, &padMixerButton, &controllerButton })
     {
         styleButton (*b);
         addAndMakeVisible (b);
@@ -914,6 +933,9 @@ DecksPage::DecksPage (EditorContext& c) : ctx (c), proc (c.getProc())
     padMixerButton.setTooltip ("Turn the TempoPAD into a mixer: a fader per column (A volume, filter, vocals, music, then B), "
                                "the crossfader on the bottom row. Also the top-right pad of the third row; the bottom-right pad goes back");
     padMixerButton.onClick = [this] { proc.mixerView = ! proc.mixerView.load(); padMixerButton.setToggleState (proc.mixerView.load(), dontSendNotification); };
+    controllerButton.setTooltip ("Teach your controller: the record (scratching), Cut, and a search knob that moves the deck "
+                                 "you last clicked a bar per click. The mouse wheel over a waveform moves a beat per notch, a bar with Shift");
+    controllerButton.onClick = [this] { ScratchPanel::showControllerMenu (ctx, controllerButton, {}); };
     quantizeButton.setToggleState (proc.decks.quantize.load(), dontSendNotification);
     quantizeButton.onClick = [this] { proc.decks.quantize = ! proc.decks.quantize.load(); quantizeButton.setToggleState (proc.decks.quantize.load(), dontSendNotification); };
     masterTap.setTooltip ("Tap the master tempo (the decks' and the sequencer's)");
@@ -1296,6 +1318,8 @@ void DecksPage::resized()
     masterTap.setBounds (mt);
     m.removeFromTop (6);
     padMixerButton.setBounds (m.removeFromTop (24));
+    m.removeFromTop (4);
+    controllerButton.setBounds (m.removeFromTop (24));
     m.removeFromTop (8);
     auto fl = m.removeFromTop (56);
     filter[0].setBounds (fl.removeFromLeft (fl.getWidth() / 2).withSizeKeepingCentre (44, 44).withY (fl.getY()));

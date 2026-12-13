@@ -635,6 +635,7 @@ PadRomplerEditor::PadRomplerEditor (PadRomplerProcessor& p)
     proc.transportMsg[PadRomplerProcessor::tbRecord] = settings->getIntValue ("transportRecord", 0);
     proc.scratchPlatterMsg = settings->getIntValue ("scratchPlatter", 0);
     proc.scratchCutMsg = settings->getIntValue ("scratchCut", 0);
+    proc.searchKnobMsg = settings->getIntValue ("searchKnob", 0);
     proc.scratchSensitivity = (float) jlimit (0.25, 8.0, settings->getDoubleValue ("scratchSensitivity", 1.0));
     smartSort = settings->getBoolValue ("smartSort", true);
     proc.easyLayout = jlimit (0, 2, settings->getIntValue ("easyLayout", 0));
@@ -1236,6 +1237,7 @@ void PadRomplerEditor::scratchControlsChanged()
     {
         settings->setValue ("scratchPlatter", proc.scratchPlatterMsg.load());
         settings->setValue ("scratchCut", proc.scratchCutMsg.load());
+        settings->setValue ("searchKnob", proc.searchKnobMsg.load());
         settings->setValue ("scratchSensitivity", (double) proc.scratchSensitivity.load());
         settings->saveIfNeeded();
     }
@@ -1253,10 +1255,16 @@ void PadRomplerEditor::learnScratchControl (int which)
     else if (which == PadRomplerProcessor::learnCut)
         msg = "Move the fader, or press the pad or button, that should cut the sound.\n\n"
               "A fader cuts at the bottom; a pad or button cuts while you hold it.";
+    else if (which == PadRomplerProcessor::learnSearch)
+        msg = "Turn the endless knob or jog wheel that should search through the song, a click or two forwards (clockwise).\n\n"
+              "On the Decks tab it moves the deck you last clicked a bar per click, staying in time.";
+    else if (which == PadRomplerProcessor::learnSearchAbs)
+        msg = "Turn the knob that should search through the song.\n\n"
+              "On the Decks tab it moves the deck you last clicked a bar per step, staying in time.";
     else return;
     scratchLearnSeen = proc.scratchLearned.load();
     proc.scratchLearn = which;
-    scratchLearnWindow = std::make_unique<AlertWindow> ("Scratch controller", msg, MessageBoxIconType::NoIcon, this);
+    scratchLearnWindow = std::make_unique<AlertWindow> ("Controller", msg, MessageBoxIconType::NoIcon, this);
     scratchLearnWindow->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
     scratchLearnWindow->enterModalState (true, ModalCallbackFunction::create ([this] (int)
     {

@@ -2015,8 +2015,50 @@ int main (int, char** argv)
         int cc = 20;
         for (int i = 0; i < 40; ++i) { m.clear(); m.addEvent (MidiMessage::controllerEvent (1, 1, cc += 2), 0); q.processBlock (b, m); }
         check (B.posSec.load() > bb0 + 0.3 && A.posSec.load() > ab0, "decks: a learned knob scratches the deck in focus");
-        q.decks.focus = -1;
         q.scratchPlatterMsg = 0;
+
+        // the search knob: a bar per click on the deck in focus
+        {
+            auto send = [&] (int ch, int num, int v) { m.clear(); m.addEvent (MidiMessage::controllerEvent (ch, num, v), 0); q.processBlock (b, m); };
+            auto idle = [&] (int blocks) { for (int i = 0; i < blocks; ++i) { m.clear(); q.processBlock (b, m); } };
+            q.scratchLearn = PadRomplerProcessor::learnSearch;
+            send (1, 30, 65);
+            check (q.searchKnobMsg.load() == Scratch::code (Scratch::platterRelative64, 1, 30) && q.scratchLearn.load() == PadRomplerProcessor::learnNone,
+                   "search: learn an endless knob");
+            const double bar = 4.0 * 60.0 / B.bpm.load();
+            B.seekReq = 15.0; idle (4);
+            const double s0 = B.posSec.load();
+            send (1, 30, 66); idle (4);                               // 2 clicks forward
+            const double s1 = B.posSec.load();
+            send (1, 30, 63); send (1, 30, 63); send (1, 30, 63); idle (4);   // 3 clicks back, in quick succession
+            const double s2 = B.posSec.load();
+            check (std::abs (s1 - (s0 + 2 * bar)) < 0.002 && std::abs (s2 - (s1 - 3 * bar)) < 0.002,
+                   "search: whole bars forwards and back, none lost (" + String (s1 - s0, 3) + ", " + String (s2 - s1, 3) + " s)");
+            q.decks.focus = -1;
+            const double s3 = B.posSec.load();
+            send (1, 30, 65); idle (4);
+            check (std::abs (B.posSec.load() - s3) < 1e-9, "search: does nothing when no deck has the focus");
+            q.decks.focus = 1;
+            B.sync = true; B.playing = true; idle ((int) (1.5 * SR / BS));
+            auto beatOf = [] (Decks::Deck& d) { return (d.posSec.load() - d.beatOffset.load()) * d.bpm.load() / 60.0; };
+            const double before = beatOf (B);
+            send (1, 30, 65); idle ((int) (0.5 * SR / BS));
+            check (std::abs (Decks::phaseError (beatOf (A), beatOf (B))) < 0.05 && beatOf (B) - before > 4.5,
+                   "search: a synced, playing deck jumps a bar and stays in time");
+            B.playing = false; B.sync = false; B.seekReq = 15.0; idle (4);
+            q.scratchLearn = PadRomplerProcessor::learnSearchAbs;
+            send (2, 31, 50);
+            check (q.searchKnobMsg.load() == Scratch::code (Scratch::platterCC, 2, 31), "search: learn an ordinary knob");
+            idle (2);
+            const double s4 = B.posSec.load();
+            send (2, 31, 52); idle (4);
+            const double s5 = B.posSec.load();
+            send (2, 31, 120); idle (4);                              // picked up somewhere else: no leap
+            check (std::abs (s5 - (s4 + 2 * bar)) < 0.002 && std::abs (B.posSec.load() - s5) < 1e-9,
+                   "search: an ordinary knob moves a bar per step, and a leap doesn't jump");
+            q.searchKnobMsg = 0;
+        }
+        q.decks.focus = -1;
 
         // end of the track
         B.seekReq = 29.5; B.playing = true; B.sync = false;
@@ -2518,6 +2560,30 @@ int main (int, char** argv)
         for (int i = 0; i < 200 && q3.decks.deck[1].track() == nullptr; ++i) MessageManager::getInstance()->runDispatchLoopUntil (50);
         dp->focusDeck (1);
         check (q3.decks.focus.load() == 1, "decks tab: clicking a deck gives it the focus");
+        {   // the mouse wheel over a waveform: a beat per notch, a bar with Shift
+            auto& v = *dp->deckViews[0];
+            auto& dk = q3.decks.deck[0];
+            auto blocks = [&] (int n) { AudioBuffer<float> b3 (2, BS); MidiBuffer m3; for (int i = 0; i < n; ++i) { m3.clear(); q3.processBlock (b3, m3); } };
+            dk.seekReq = 10.0; blocks (4);
+            const double w0 = dk.posSec.load(), beat = 60.0 / dk.bpm.load();
+            MouseWheelDetails wd {}; wd.deltaY = -0.2f; wd.isSmooth = false;   // one notch down = later
+            Component* wave = nullptr;
+            for (auto* c : v.getChildren()) if (dynamic_cast<DeckView::Wave*> (c) != nullptr) { wave = c; break; }
+            const auto at = wave->getLocalBounds().getCentre().toFloat();
+            const MouseEvent ev (Desktop::getInstance().getMainMouseSource(), at, ModifierKeys(), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                 wave, wave, Time::getCurrentTime(), at, Time::getCurrentTime(), 1, false);
+            wave->mouseWheelMove (ev, wd); wave->mouseWheelMove (ev, wd);
+            blocks (4);
+            const double w1 = dk.posSec.load();
+            const MouseEvent evShift (Desktop::getInstance().getMainMouseSource(), at, ModifierKeys (ModifierKeys::shiftModifier), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                      wave, wave, Time::getCurrentTime(), at, Time::getCurrentTime(), 1, false);
+            wd.deltaY = 0.2f;                                                  // up = earlier
+            wave->mouseWheelMove (evShift, wd);
+            blocks (4);
+            check (std::abs (w1 - (w0 + 2 * beat)) < 0.002 && std::abs (dk.posSec.load() - (w1 - 4 * beat)) < 0.002 && q3.decks.focus.load() == 0,
+                   "wheel: a beat per notch, a bar with Shift, and the deck takes the focus");
+            dp->focusDeck (1);
+        }
         q3.decks.deck[0].sync = true; q3.decks.deck[1].sync = true;
         q3.decks.deck[0].playing = true; q3.decks.deck[1].playing = true;
         q3.decks.crossfader = 0.35f;

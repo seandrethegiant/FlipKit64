@@ -26,6 +26,7 @@ void Deck::setTrack (SamplePtr s)
 {
     setStems (nullptr);                                  // first, so the old stems never play under the new track
     looping = false; loopBeats = 0;                      // and no loop from the old one
+    searchBeats = 0;
     if (held != nullptr) retired.push_back (held);
     held = s;
     std::atomic_store (&shared, std::shared_ptr<const SampleData> (s));
@@ -72,6 +73,11 @@ void Engine::prepare (double rate)
 double Engine::snapped (const Deck& d, double t) const
 {
     return quantize.load() ? Grid::nearestBeat (t, d.bpm.load(), d.beatOffset.load()) : t;
+}
+
+void Engine::search (int i, int beats)
+{
+    if (isPositiveAndBelow (i, numDecks) && beats != 0) deck[i].searchBeats.fetch_add (beats);
 }
 
 void Engine::hotCue (int i, int c)
@@ -201,7 +207,14 @@ void Engine::renderDeck (Deck& d, int, float* L, float* R, int n, double beat0, 
         for (int s = 0; s < numStems; ++s) d.stemGain[s] = useStems ? d.stemTarget (s) : 1.0f;
 
     bool restart = false;
-    if (const double seek = d.seekReq.exchange (-1.0); seek >= 0.0)
+    double seek = d.seekReq.exchange (-1.0);
+    if (const int beats = d.searchBeats.exchange (0); beats != 0)
+    {   // search knob / wheel: whole beats from where it is (or from a jump asked for in this block), so the beat stays in phase
+        const double tb = d.bpm.load();
+        const double from = seek >= 0.0 ? seek : d.pos / srcRate;
+        seek = jlimit (0.0, last / srcRate, from + beats * (tb >= 20.0 ? Grid::beatLen (tb) : searchSecondsPerBeatNoTempo));
+    }
+    if (seek >= 0.0)
     {
         d.pos = jlimit (0.0, last, seek * srcRate);
         for (auto& c : d.cursors) c = {};                                  // the stretcher starts again from here (else it would carry on from before)

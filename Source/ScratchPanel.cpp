@@ -198,6 +198,19 @@ void ScratchPanel::mouseUp (const MouseEvent&)
 
 void ScratchPanel::showControlsMenu()
 {
+    showControllerMenu (ctx, controlsButton, [safe = Component::SafePointer<ScratchPanel> (this)] { if (safe != nullptr) safe->refresh(); });
+}
+
+String ScratchPanel::describeSearch (int code)
+{
+    if (code == 0) return "not set";
+    const int type = code >> 16, ch = (code >> 8) & 0xFF, num = code & 0x7F;
+    return (type == Scratch::platterCC ? "knob CC " : "endless CC ") + String (num) + (ch > 0 ? ", ch " + String (ch) : String());
+}
+
+void ScratchPanel::showControllerMenu (EditorContext& ctx, Component& target, std::function<void()> after)
+{
+    auto& proc = ctx.getProc();
     PopupMenu m;
     m.addSectionHeader ("Record (scratching)");
     m.addItem (1, "Learn a knob, touch strip or pitch bend...");
@@ -213,16 +226,23 @@ void ScratchPanel::showControlsMenu()
     m.addSectionHeader ("Cut");
     m.addItem (4, "Learn a fader, or a pad or button to hold...");
     m.addItem (5, "Forget it  (" + describeCut (proc.scratchCutMsg.load()) + ")", proc.scratchCutMsg.load() != 0);
-    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&controlsButton),
-                     [this, safe = Component::SafePointer<ScratchPanel> (this), choices] (int r)
+    m.addSectionHeader ("Search (Decks: a bar per click)");
+    m.addItem (6, "Learn an endless knob or jog wheel...");
+    m.addItem (7, "Learn an ordinary knob...");
+    m.addItem (8, "Forget it  (" + describeSearch (proc.searchKnobMsg.load()) + ")", proc.searchKnobMsg.load() != 0);
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&target),
+                     [&ctx, &proc, after, choices] (int r)
     {
-        if (safe == nullptr || r == 0) return;
+        if (r == 0) return;
         if (r == 1) ctx.learnScratchControl (PadRomplerProcessor::learnPlatter);
         else if (r == 2) ctx.learnScratchControl (PadRomplerProcessor::learnPlatterJog);
         else if (r == 4) ctx.learnScratchControl (PadRomplerProcessor::learnCut);
+        else if (r == 6) ctx.learnScratchControl (PadRomplerProcessor::learnSearch);
+        else if (r == 7) ctx.learnScratchControl (PadRomplerProcessor::learnSearchAbs);
         else if (r == 3) { proc.scratchPlatterMsg = 0; ctx.scratchControlsChanged(); }
         else if (r == 5) { proc.scratchCutMsg = 0; ctx.scratchControlsChanged(); }
+        else if (r == 8) { proc.searchKnobMsg = 0; ctx.scratchControlsChanged(); }
         else if (r >= 20 && r < 24) { proc.scratchSensitivity = choices[r - 20]; ctx.scratchControlsChanged(); }
-        refresh();
+        if (after) after();
     });
 }

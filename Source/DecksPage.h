@@ -79,9 +79,11 @@ public:
         void mouseDown (const juce::MouseEvent&) override;
         void mouseDrag (const juce::MouseEvent&) override;
         void mouseUp (const juce::MouseEvent&) override;
+        void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;   // a beat per notch, a bar with Shift
         DeckView& view;
         bool zoomed;
         double dragLast = 0.0;
+        float wheelSum = 0.0f;                          // a trackpad's small scrolls, adding up to a step
     };
     struct Platter : public juce::Component
     {
@@ -199,7 +201,7 @@ private:
     // mixer
     juce::Slider volume[Decks::numDecks], filter[Decks::numDecks], crossfader;
     juce::TextButton curveButton { "Smooth" }, masterTap { "TAP" }, masterDown { "-" }, masterUp { "+" }, quantizeButton { "Quantize" },
-                     padMixerButton { "Pad mixer" };
+                     padMixerButton { "Pad mixer" }, controllerButton { "Controller..." };
     juce::Label masterLabel, mixLabel;
     Decks::TapTempo masterTaps;
 

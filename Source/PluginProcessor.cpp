@@ -1090,7 +1090,14 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
     const int learn = scratchLearn.load();
     if (learn != learnNone)
     {
-        if (learn == learnCut && (cc || noteOn))
+        if (learn == learnSearch && cc)
+        {   // an endless knob or jog wheel: small steps either side of 64, or of 0 (two's complement)
+            const int v = msg.getControllerValue();
+            searchKnobMsg = Scratch::code (v >= 40 && v <= 88 ? Scratch::platterRelative64 : Scratch::platterRelative, ch, number);
+        }
+        else if (learn == learnSearchAbs && cc)
+            searchKnobMsg = Scratch::code (Scratch::platterCC, ch, number);
+        else if (learn == learnCut && (cc || noteOn))
             scratchCutMsg = Scratch::code (cc ? Scratch::cutCC : Scratch::cutNote, ch, number);
         else if (learn == learnPlatter && (cc || bend))
             scratchPlatterMsg = Scratch::code (bend ? Scratch::platterBend : Scratch::platterCC, ch, number);
@@ -1102,8 +1109,28 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
         else return noteOff;                                  // something else: ignore it (let go of a pad, etc.)
         scratchLearn = learnNone;
         scratchLastAbs = -1;
+        searchLastAbs = (learn == learnSearchAbs && cc) ? msg.getControllerValue() : -1;   // the next step already counts
         scratchLearned.fetch_add (1);
         return true;
+    }
+
+    if (const int sm = searchKnobMsg.load(); sm != 0 && cc)
+    {
+        const int type = sm >> 16, sch = (sm >> 8) & 0xFF, snum = sm & 0x7F;
+        if ((sch == 0 || sch == ch) && number == snum)
+        {
+            const int v = msg.getControllerValue();
+            int bars = 0;
+            if (type == Scratch::platterRelative64) bars = v - 64;
+            else if (type == Scratch::platterRelative) bars = v < 64 ? v : v - 128;
+            else
+            {   // an ordinary knob: a bar per step; a big leap = picked up somewhere new (no jump)
+                if (searchLastAbs >= 0 && std::abs (v - searchLastAbs) <= 16) bars = v - searchLastAbs;
+                searchLastAbs = v;
+            }
+            if (const int f = decks.focus.load(); f >= 0) decks.search (f, bars * Decks::Grid::beatsPerBar);
+            return true;
+        }
     }
 
     if (const int pm = scratchPlatterMsg.load(); pm != 0)
