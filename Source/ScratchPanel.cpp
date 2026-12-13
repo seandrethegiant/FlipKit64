@@ -230,6 +230,10 @@ void ScratchPanel::showControllerMenu (EditorContext& ctx, Component& target, st
     m.addItem (6, "Learn an endless knob or jog wheel...");
     m.addItem (7, "Learn an ordinary knob...");
     m.addItem (8, "Forget it  (" + describeSearch (proc.searchKnobMsg.load()) + ")", proc.searchKnobMsg.load() != 0);
+    m.addSectionHeader ("Sections (Decks: verse, chorus... a section per click)");
+    m.addItem (9, "Learn an endless knob or jog wheel...");
+    m.addItem (10, "Learn an ordinary knob...");
+    m.addItem (11, "Forget it  (" + describeSearch (proc.sectionKnobMsg.load()) + ")", proc.sectionKnobMsg.load() != 0);
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&target),
                      [&ctx, &proc, after, choices] (int r)
     {
@@ -242,6 +246,9 @@ void ScratchPanel::showControllerMenu (EditorContext& ctx, Component& target, st
         else if (r == 3) { proc.scratchPlatterMsg = 0; ctx.scratchControlsChanged(); }
         else if (r == 5) { proc.scratchCutMsg = 0; ctx.scratchControlsChanged(); }
         else if (r == 8) { proc.searchKnobMsg = 0; ctx.scratchControlsChanged(); }
+        else if (r == 9) ctx.learnScratchControl (PadRomplerProcessor::learnSection);
+        else if (r == 10) ctx.learnScratchControl (PadRomplerProcessor::learnSectionAbs);
+        else if (r == 11) { proc.sectionKnobMsg = 0; ctx.scratchControlsChanged(); }
         else if (r >= 20 && r < 24) { proc.scratchSensitivity = choices[r - 20]; ctx.scratchControlsChanged(); }
         if (after) after();
     });

@@ -36,7 +36,13 @@ target_sources(FlipKit64 PRIVATE
     Source/Theme.cpp
     Source/ScratchPanel.cpp
     Source/Decks.cpp
-    Source/DecksPage.cpp)
+    Source/DecksPage.cpp
+    Source/SongSections.cpp
+    Source/SectionFinder.cpp)
+
+# The All-In-One song structure model (MIT, ThirdParty/allin1), built in.
+juce_add_binary_data(FlipKitModels HEADER_NAME FlipKitModels.h NAMESPACE FlipKitModels
+    SOURCES ThirdParty/allin1/allinone16.bin)
 
 target_compile_features(FlipKit64 PRIVATE cxx_std_17)
 
@@ -54,7 +60,7 @@ target_compile_definitions(FlipKit64 PUBLIC
     JUCE_USE_MP3AUDIOFORMAT=1)
 
 target_link_libraries(FlipKit64
-    PRIVATE juce::juce_audio_utils juce::juce_audio_formats
+    PRIVATE juce::juce_audio_utils juce::juce_audio_formats FlipKitModels
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 
 # Network locations (SMB shares) via libsmb2 (LGPL-2.1+). Windows reaches shares natively (\\PC\share),
@@ -112,10 +118,10 @@ endif()
 option(PADROMPLER_TESTS "Build offline audio tests" OFF)
 if (PADROMPLER_TESTS)
     juce_add_console_app(rompler_test)
-    target_sources(rompler_test PRIVATE tests/test.cpp Source/PluginProcessor.cpp Source/ExternalMidi.cpp Source/PluginEditor.cpp Source/SamplerPage.cpp Source/SequencerPage.cpp Source/SongPanel.cpp Source/KeysRoll.cpp Source/EnvelopeEditor.cpp Source/Lights.cpp Source/KitFill.cpp Source/SampleSearch.cpp Source/Network.cpp Source/NetBrowser.cpp Source/PreviewStrip.cpp Source/Theme.cpp Source/ScratchPanel.cpp Source/Decks.cpp Source/DecksPage.cpp)
+    target_sources(rompler_test PRIVATE tests/test.cpp Source/PluginProcessor.cpp Source/ExternalMidi.cpp Source/PluginEditor.cpp Source/SamplerPage.cpp Source/SequencerPage.cpp Source/SongPanel.cpp Source/KeysRoll.cpp Source/EnvelopeEditor.cpp Source/Lights.cpp Source/KitFill.cpp Source/SampleSearch.cpp Source/Network.cpp Source/NetBrowser.cpp Source/PreviewStrip.cpp Source/Theme.cpp Source/ScratchPanel.cpp Source/Decks.cpp Source/DecksPage.cpp Source/SongSections.cpp Source/SectionFinder.cpp)
     target_compile_definitions(rompler_test PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_FLAC=1 JUCE_USE_OGGVORBIS=1 JUCE_USE_MP3AUDIOFORMAT=1 JucePlugin_Name="FlipKit64" FLIPKIT_VERSION_LABEL="0.9.14 beta" FLIPKIT_DEV=1 JUCE_MODAL_LOOPS_PERMITTED=1)
     target_include_directories(rompler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty)
-    target_link_libraries(rompler_test PRIVATE juce::juce_audio_utils juce::juce_audio_formats juce::juce_recommended_config_flags)
+    target_link_libraries(rompler_test PRIVATE juce::juce_audio_utils juce::juce_audio_formats juce::juce_recommended_config_flags FlipKitModels)
     if (FLIPKIT_STEMS)
         target_sources(rompler_test PRIVATE Source/StemSeparator.cpp Source/StemJob.cpp)
         target_include_directories(rompler_test PRIVATE ${ort_headers_SOURCE_DIR}/include)

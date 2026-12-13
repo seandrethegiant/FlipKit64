@@ -135,6 +135,16 @@ namespace Decks
         std::atomic<double> seekReq { -1.0 };      // editor: jump here (seconds), -1 = none
         std::atomic<int> searchBeats { 0 };        // search knob / mouse wheel: move this many beats (whole beats, so a synced deck stays in time)
 
+        // The song's sections (intro, verse, chorus...: SongSections, from the stems), each starting on a bar.
+        static constexpr int maxSections = 64;
+        std::atomic<int> numSections { 0 };
+        std::atomic<double> sectionStart[maxSections] {};
+        std::atomic<int> sectionLabel[maxSections] {};
+        void setSections (const std::vector<std::pair<double, int>>& startAndLabel);   // editor
+        int sectionAt (double seconds) const;      // the section playing at this time (-1 = none)
+        std::atomic<int> sectionJumps { 0 };       // section knob: move this many sections (keeping the place in the bar)
+        std::atomic<int> sectionGoto { -1 };       // editor: go to this section (keeping the place in the bar)
+
         // hot cues (seconds, -1 = not set) and the loop (seconds; plays from in to out and round again)
         static constexpr int numHotCues = 8;
         std::atomic<double> hotCue[numHotCues] { -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0 };
@@ -213,6 +223,7 @@ namespace Decks
         void exitLoop (int deck);
         double snapped (const Deck&, double seconds) const;   // on the nearest beat, with Quantize
         void search (int deck, int beats);         // move the deck by whole beats from where it is (half a second a beat without a tempo)
+        void sectionJump (int deck, int sections); // to the next / previous section(s); back goes to this one's start first
         static constexpr double searchSecondsPerBeatNoTempo = 0.5;
 
         void prepare (double hostRate);            // message thread, before audio

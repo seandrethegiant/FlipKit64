@@ -26,7 +26,8 @@ void Deck::setTrack (SamplePtr s)
 {
     setStems (nullptr);                                  // first, so the old stems never play under the new track
     looping = false; loopBeats = 0;                      // and no loop from the old one
-    searchBeats = 0;
+    searchBeats = 0; sectionJumps = 0; sectionGoto = -1;
+    numSections = 0;
     if (held != nullptr) retired.push_back (held);
     held = s;
     std::atomic_store (&shared, std::shared_ptr<const SampleData> (s));
@@ -73,6 +74,27 @@ void Engine::prepare (double rate)
 double Engine::snapped (const Deck& d, double t) const
 {
     return quantize.load() ? Grid::nearestBeat (t, d.bpm.load(), d.beatOffset.load()) : t;
+}
+
+void Deck::setSections (const std::vector<std::pair<double, int>>& parts)
+{
+    numSections = 0;
+    const int n = jmin ((int) parts.size(), maxSections);
+    for (int i = 0; i < n; ++i) { sectionStart[i] = parts[(size_t) i].first; sectionLabel[i] = parts[(size_t) i].second; }
+    numSections = n;
+}
+
+int Deck::sectionAt (double t) const
+{
+    int found = -1;
+    for (int i = 0, n = numSections.load(); i < n; ++i)
+        if (sectionStart[i].load() <= t + 1e-3) found = i;
+    return found;
+}
+
+void Engine::sectionJump (int i, int n)
+{
+    if (isPositiveAndBelow (i, numDecks) && n != 0) deck[i].sectionJumps.fetch_add (n);
 }
 
 void Engine::search (int i, int beats)
@@ -213,6 +235,32 @@ void Engine::renderDeck (Deck& d, int, float* L, float* R, int n, double beat0, 
         const double tb = d.bpm.load();
         const double from = seek >= 0.0 ? seek : d.pos / srcRate;
         seek = jlimit (0.0, last / srcRate, from + beats * (tb >= 20.0 ? Grid::beatLen (tb) : searchSecondsPerBeatNoTempo));
+    }
+    {   // sections: to the start of one, at the same place in the bar while playing (so it lands in time)
+        const int jumps = d.sectionJumps.exchange (0), go = d.sectionGoto.exchange (-1), ns = d.numSections.load();
+        if ((jumps != 0 || go >= 0) && ns > 0)
+        {
+            const double now = seek >= 0.0 ? seek : d.pos / srcRate;
+            const double tb = d.bpm.load(), bar = tb >= 20.0 ? Grid::beatsPerBar * Grid::beatLen (tb) : 0.0;
+            int target = go;
+            if (go < 0)
+            {
+                const int cur = jmax (0, d.sectionAt (now));
+                const bool intoIt = now - d.sectionStart[cur].load() > jmax (1.0, bar);   // back: this one's start first
+                target = jumps > 0 ? cur + jumps : cur + jumps + (intoIt ? 1 : 0);
+            }
+            target = jlimit (0, ns - 1, target);
+            double t = d.sectionStart[target].load();
+            if (d.playing.load() && bar > 0.0)
+            {
+                const double off = d.beatOffset.load();
+                auto inBar = [&] (double x) { double p = std::fmod (x - off, bar); return p < 0.0 ? p + bar : p; };
+                double shift = inBar (now) - inBar (t);
+                if (shift < -0.5 * bar) shift += bar; else if (shift > 0.5 * bar) shift -= bar;   // the in-time spot nearest the section start
+                t += shift;
+            }
+            seek = jlimit (0.0, last / srcRate, t);
+        }
     }
     if (seek >= 0.0)
     {

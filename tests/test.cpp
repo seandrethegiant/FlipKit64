@@ -7,6 +7,8 @@
 #include "../Source/KitFill.h"
 #include "../Source/SampleSearch.h"
 #include "../Source/SongPanel.h"
+#include "../Source/SectionFinder.h"
+#include "../Source/DecksPage.h"
 #include <cstdio>
 using namespace juce;
 
@@ -2593,6 +2595,9 @@ int main (int, char** argv)
             q3.decks.deck[0].setStems (set);
             q3.decks.deck[0].stemOn[Decks::vocals] = false;
             dp->deckViews[0]->stemsChanged();
+            dp->deckViews[0]->setSections ({ { 0.0, SongSections::intro }, { 4.85, SongSections::verse }, { 14.45, SongSections::chorus },
+                                             { 24.05, SongSections::verse }, { 33.65, SongSections::chorus } });
+            check (q3.decks.deck[0].numSections.load() == 5, "sections ui: the deck gets the sections shown");
             q3.decks.deck[0].hotCue[0] = 1.45; q3.decks.deck[0].hotCue[1] = 2.65; q3.decks.deck[0].hotCue[4] = 4.45;
             q3.decks.deck[0].loopIn = 2.05; q3.decks.deck[0].loopOut = 4.45; q3.decks.deck[0].loopBeats = 4; q3.decks.deck[0].looping = true;
             check (dp->deckViews[0]->stemButtons[Decks::drums].isVisible() && ! dp->deckViews[0]->splitButton.isVisible()
@@ -2603,6 +2608,8 @@ int main (int, char** argv)
             for (int i = 0; i < (int) (3.0 * SR / BS); ++i) { m3.clear(); q3.processBlock (b3, m3); }
         }
         MessageManager::getInstance()->runDispatchLoopUntil (150);
+        check (dp->deckViews[0]->sectionText().startsWith ("[Intro, ") || dp->deckViews[0]->sectionText().startsWith ("[Verse 1, "),
+               "sections ui: the deck says which section it's in (" + dp->deckViews[0]->sectionText() + ")");
         if (auto* dir = std::getenv ("FLIPKIT_SHOTS"))
         {
             File out (dir); out.createDirectory();
@@ -2617,6 +2624,178 @@ int main (int, char** argv)
         check (q3.decks.focus.load() == -1, "decks tab: leaving it hands the learned platter back to the pads");
         ed.reset();
         lib.deleteRecursively();
+    }
+    {   // ---------------- song sections (the All-In-One model, from the stems)
+        // A made-up song on its stems, 120 BPM (a bar is 2 s): intro 8 bars, verse 16, chorus 16, verse 16,
+        // chorus 16, bridge 8, chorus 16, outro 8. Drums, bass, chords ("other") and a sung-ish melody ("vocals").
+        constexpr double sr = 44100.0, beat = 0.5, bar = 2.0;
+        struct P { int label; int bars; };
+        const P plan[] = { { SongSections::intro, 8 }, { SongSections::verse, 16 }, { SongSections::chorus, 16 }, { SongSections::verse, 16 },
+                           { SongSections::chorus, 16 }, { SongSections::bridge, 8 }, { SongSections::chorus, 16 }, { SongSections::outro, 8 } };
+        int totalBars = 0; for (auto& p : plan) totalBars += p.bars;
+        const int L = (int) ((totalBars * bar + 1.0) * sr);
+        std::vector<float> st[4];                          // drums, bass, other, vocals
+        for (auto& v : st) v.assign ((size_t) L, 0.0f);
+        Random rng (1);
+        auto add = [&] (int k, double t, const std::vector<float>& sig, float gain)
+        {
+            const int i = (int) (t * sr);
+            for (size_t j = 0; j < sig.size() && i + (int) j < L; ++j) st[k][(size_t) i + j] += sig[j] * gain;
+        };
+        auto mtof = [] (double m) { return 440.0 * std::pow (2.0, (m - 69.0) / 12.0); };
+        auto tone = [&] (double f, double dur, double amp, int harms, double decay, double vib = 0.0)
+        {
+            std::vector<float> o ((size_t) (dur * sr));
+            for (size_t i = 0; i < o.size(); ++i)
+            {
+                const double tt = (double) i / sr;
+                const double ph = 2.0 * MathConstants<double>::pi * f * tt + (vib > 0.0 ? vib * std::sin (2.0 * MathConstants<double>::pi * 5.5 * tt) : 0.0);
+                double v = 0.0;
+                for (int h = 1; h <= harms; ++h) v += std::sin (ph * h) / h;
+                o[i] = (float) (amp * v * jmin (1.0, tt / 0.01) * std::exp (-decay * tt));
+            }
+            return o;
+        };
+        auto noise = [&] (double dur, double amp, double decay)
+        {
+            std::vector<float> o ((size_t) (dur * sr));
+            for (size_t i = 0; i < o.size(); ++i) o[i] = (float) (amp * (rng.nextFloat() * 2.0 - 1.0) * 1.7 * std::exp (-decay * (double) i / sr));
+            return o;
+        };
+        const auto kick = tone (55.0, 0.3, 0.9, 1, 12.0), snare = noise (0.2, 0.4, 25.0), hat = noise (0.05, 0.15, 80.0);
+        auto prog = [] (int label) -> std::array<int, 4>
+        {
+            if (label == SongSections::chorus) return { 53, 55, 48, 57 };
+            if (label == SongSections::bridge) return { 50, 52, 53, 55 };
+            return { 57, 53, 48, 55 };
+        };
+        const int melV[8] = { 69, 67, 69, 72, 71, 69, 67, 64 }, melC[8] = { 76, 77, 79, 76, 74, 72, 74, 76 };
+        std::vector<double> truth;                     // each part's start, seconds
+        double t = 0.0;
+        for (auto& p : plan)
+        {
+            truth.push_back (t);
+            const bool ch = p.label == SongSections::chorus, sung = ch || p.label == SongSections::verse;
+            for (int b = 0; b < p.bars; ++b)
+            {
+                const int root = prog (p.label)[(size_t) (b % 4)];
+                const float loud = ch ? 1.4f : 1.0f;
+                for (int qb = 0; qb < 4; ++qb)
+                {
+                    const double tb = t + qb * beat;
+                    if (sung || (p.label == SongSections::outro && b < 4))
+                    {
+                        if (qb == 0 || qb == 2 || (ch && qb == 3)) add (0, tb, kick, loud);
+                        if (qb == 1 || qb == 3) add (0, tb, snare, loud);
+                    }
+                    for (int e = 0; e < 2; ++e) add (0, tb + e * beat / 2, hat, ch ? 1.5f : 1.0f);
+                    if (p.label != SongSections::bridge || qb == 0) add (1, tb, tone (mtof (root - 12), beat * 0.9, 0.5, 3, 2.0), loud);
+                }
+                const int third = (root == 57 || root == 52 || root == 50) ? 3 : 4;
+                for (int n : { root, root + third, root + 7 }) add (2, t, tone (mtof (n), bar, 0.18, 4, ch ? 0.3 : 0.8), loud);
+                if (sung)
+                    for (int i = 0; i < 2; ++i)
+                        add (3, t + i * 2 * beat, tone (mtof ((ch ? melC : melV)[(b * 2 + i) % 8]), 2 * beat * 0.95, 0.3, 3, 0.5, 0.4), loud);
+                t += bar;
+            }
+        }
+        auto set = std::make_shared<Decks::StemSet>();
+        const int order[Decks::numStems] = { 0, 1, 2, 3, -1, -1 };   // drums, bass, other, vocals; guitar and piano silent
+        for (int s = 0; s < Decks::numStems; ++s)
+        {
+            auto d = std::make_shared<SampleData>();
+            d->sampleRate = sr;
+            d->audio.setSize (2, L);
+            d->audio.clear();
+            if (order[s] >= 0)
+            {
+                float peak = 1.0f;
+                for (float v : st[order[s]]) peak = jmax (peak, std::abs (v));
+                for (int c = 0; c < 2; ++c)
+                    for (int i = 0; i < L; ++i) d->audio.setSample (c, i, st[order[s]][(size_t) i] / peak);
+            }
+            set->stem[s] = d;
+        }
+
+        auto model = SectionFinder::model();
+        check (model != nullptr && SongSections::numModels (*model) == 8, "sections: the built-in model loads (8 folds)");
+        const auto t0 = Time::getMillisecondCounterHiRes();
+        float lastProgress = -1.0f; bool rising = true;
+        const auto parts = SectionFinder::find (*set, 120.0, 0.0, [&] (float p) { rising = rising && p >= lastProgress; lastProgress = p; return true; });
+        const double took = (Time::getMillisecondCounterHiRes() - t0) * 0.001;
+        String got;
+        for (int i = 0; i < (int) parts.size(); ++i) got << String (parts[(size_t) i].start, 0) << " " << SectionFinder::numberedName (parts, i) << ", ";
+        std::printf ("  sections found in %.1f s: %s\n", took, got.toRawUTF8());
+        auto labelAt = [&] (double sec) { int l = -1; for (auto& p : parts) if (p.start <= sec) l = p.label; return l; };
+        bool labelsRight = true;
+        for (size_t i = 0; i < truth.size(); ++i)
+        {
+            const double mid = (truth[i] + (i + 1 < truth.size() ? truth[i + 1] : totalBars * bar)) * 0.5;
+            labelsRight = labelsRight && labelAt (mid) == plan[i].label;
+        }
+        check (labelsRight, "sections: intro, verses, choruses, bridge and outro are named right (" + got + ")");
+        int near = 0;
+        for (double tr : truth) for (auto& p : parts) if (std::abs (p.start - tr) <= 2 * bar + 1e-6) { ++near; break; }
+        bool onBars = true;
+        for (auto& p : parts) onBars = onBars && std::abs (std::fmod (p.start, bar)) < 1e-6;
+        check (near >= (int) truth.size() - 1 && onBars, "sections: start within 2 bars of the real changes, on the bar lines (" + String (near) + "/" + String ((int) truth.size()) + ")");
+        check (rising && lastProgress > 0.99f, "sections: progress goes up to the end");
+        {
+            bool stopped = SectionFinder::find (*set, 120.0, 0.0, [] (float p) { return p < 0.3f; }).empty();
+            check (stopped, "sections: a search can be stopped part way");
+        }
+        {   // tidying the model's raw parts
+            std::vector<SongSections::Section> raw { { 0.0, 0.3, SongSections::start }, { 0.3, 16.1, SongSections::intro }, { 16.1, 16.9, SongSections::verse },
+                                                      { 16.9, 47.8, SongSections::verse }, { 47.8, 80.2, SongSections::chorus }, { 80.2, 81.0, SongSections::end } };
+            const auto tidy = SectionFinder::tidy (raw, 120.0, 0.0);
+            check (tidy.size() == 3 && tidy[0].start == 0.0 && tidy[0].label == SongSections::intro && tidy[1].start == 16.0 && tidy[1].label == SongSections::verse
+                   && tidy[2].start == 48.0 && tidy[2].label == SongSections::chorus,
+                   "sections: tidy snaps starts to bars, folds the tiny bits and the silence in");
+            check (SectionFinder::numberedName (parts, 2) == "Chorus 1" && SectionFinder::numberedName (tidy, 1) == "Verse", "sections: numbered names (Chorus 1, Verse)");
+        }
+
+        // the decks: jump between sections, in time
+        PadRomplerProcessor q; q.prepareToPlay (48000.0, 64);
+        AudioBuffer<float> b (2, 64); MidiBuffer m;
+        auto blocks = [&] (int n) { for (int i = 0; i < n; ++i) { m.clear(); q.processBlock (b, m); } };
+        auto& A = q.decks.deck[0];
+        A.setTrack (set->stem[Decks::drums]); A.bpm = 120.0; A.beatOffset = 0.0;
+        std::vector<std::pair<double, int>> starts;
+        for (auto& p : parts) starts.push_back ({ p.start, p.label });
+        A.setSections (starts);
+        blocks (4);
+        q.decks.sectionJump (0, 1); blocks (4);
+        check (std::abs (A.posSec.load() - parts[1].start) < 0.01, "section jump: a stopped deck goes to the next section's start");
+        A.seekReq = parts[2].start + 5.3; blocks (4);
+        q.decks.sectionJump (0, -1); blocks (4);
+        check (std::abs (A.posSec.load() - parts[2].start) < 0.01, "section jump: back from inside a section goes to its start first");
+        q.decks.sectionJump (0, -1); blocks (4);
+        check (std::abs (A.posSec.load() - parts[1].start) < 0.01, "section jump: back again: the section before");
+        A.playing = true; blocks ((int) (1.25 * 48000 / 64));       // playing, part way through a bar
+        const double inBar = std::fmod (A.posSec.load(), bar);
+        q.decks.sectionJump (0, 2); blocks (2);
+        double moved = A.posSec.load() - parts[3].start;
+        check (std::abs (std::fmod (A.posSec.load(), bar) - std::fmod (inBar + 2 * 64 / 48000.0, bar)) < 0.02 && std::abs (moved) <= bar * 0.5 + 0.02,
+               "section jump: a playing deck lands at the same place in the bar, next to the section start (" + String (moved, 2) + " s)");
+        A.sectionGoto = 0; blocks (2);
+        check (A.posSec.load() < bar * 0.5 + 0.05, "section jump: going to a section by number (clicking its band)");
+        A.playing = false; blocks (4);
+        q.sectionKnobMsg = Scratch::code (Scratch::platterRelative64, 1, 40);
+        q.decks.focus = 0;
+        A.seekReq = 0.0; blocks (4);
+        m.clear(); m.addEvent (MidiMessage::controllerEvent (1, 40, 65), 0); q.processBlock (b, m); blocks (4);
+        check (std::abs (A.posSec.load() - parts[1].start) < 0.01, "section knob: a click moves the focused deck a section");
+        A.setTrack (set->stem[Decks::bass]);
+        check (A.numSections.load() == 0, "sections: a new track starts without the old one's sections");
+
+        {   // remembered with the track
+            TrackLibrary lib (q);
+            const File f = File::getSpecialLocation (File::tempDirectory).getChildFile ("fk-sections-test.wav");
+            lib.rememberSections (f, parts);
+            std::vector<SectionFinder::Part> back;
+            check (lib.sectionsFor (f, back) && back.size() == parts.size() && back[2].label == parts[2].label && back[2].start == parts[2].start,
+                   "sections: remembered with the track");
+        }
     }
     {   // ---------------- colour themes
         using namespace UI;

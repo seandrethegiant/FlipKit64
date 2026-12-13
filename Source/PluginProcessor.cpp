@@ -1097,6 +1097,13 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
         }
         else if (learn == learnSearchAbs && cc)
             searchKnobMsg = Scratch::code (Scratch::platterCC, ch, number);
+        else if (learn == learnSection && cc)
+        {
+            const int v = msg.getControllerValue();
+            sectionKnobMsg = Scratch::code (v >= 40 && v <= 88 ? Scratch::platterRelative64 : Scratch::platterRelative, ch, number);
+        }
+        else if (learn == learnSectionAbs && cc)
+            sectionKnobMsg = Scratch::code (Scratch::platterCC, ch, number);
         else if (learn == learnCut && (cc || noteOn))
             scratchCutMsg = Scratch::code (cc ? Scratch::cutCC : Scratch::cutNote, ch, number);
         else if (learn == learnPlatter && (cc || bend))
@@ -1110,6 +1117,8 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
         scratchLearn = learnNone;
         scratchLastAbs = -1;
         searchLastAbs = (learn == learnSearchAbs && cc) ? msg.getControllerValue() : -1;   // the next step already counts
+        sectionLastAbs = (learn == learnSectionAbs && cc) ? msg.getControllerValue() : -1;
+        sectionAbsSum = 0;
         scratchLearned.fetch_add (1);
         return true;
     }
@@ -1129,6 +1138,27 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
                 searchLastAbs = v;
             }
             if (const int f = decks.focus.load(); f >= 0) decks.search (f, bars * Decks::Grid::beatsPerBar);
+            return true;
+        }
+    }
+
+    if (const int sm = sectionKnobMsg.load(); sm != 0 && cc)
+    {
+        const int type = sm >> 16, sch = (sm >> 8) & 0xFF, snum = sm & 0x7F;
+        if ((sch == 0 || sch == ch) && number == snum)
+        {
+            const int v = msg.getControllerValue();
+            int moves = 0;
+            if (type == Scratch::platterRelative64) moves = v - 64;
+            else if (type == Scratch::platterRelative) moves = v < 64 ? v : v - 128;
+            else
+            {   // an ordinary knob: a section per 4 steps; a big leap = picked up somewhere new
+                if (sectionLastAbs >= 0 && std::abs (v - sectionLastAbs) <= 16) sectionAbsSum += v - sectionLastAbs;
+                sectionLastAbs = v;
+                moves = sectionAbsSum / 4;
+                sectionAbsSum -= moves * 4;
+            }
+            if (const int f = decks.focus.load(); f >= 0 && moves != 0) decks.sectionJump (f, moves);
             return true;
         }
     }

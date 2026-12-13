@@ -1,6 +1,7 @@
 #pragma once
 #include "Common.h"
 #include "Decks.h"
+#include "SectionFinder.h"
 
 // ---- Track library: a folder of songs with their tempo and key, worked out in the background and remembered.
 class TrackLibrary : private juce::Thread
@@ -34,6 +35,10 @@ public:
     void rememberCues (const juce::File& track, const std::array<double, 8>& cues);
     std::array<double, 8> cuesFor (const juce::File& track) const;      // -1 = not set
     juce::Array<juce::File> stemsFor (const juce::File& track) const;
+    // A track's sections, once found (from its stems). False if none yet.
+    void rememberSections (const juce::File& track, const std::vector<SectionFinder::Part>& parts);
+    bool sectionsFor (const juce::File& track, std::vector<SectionFinder::Part>& parts) const;
+    void flush() const { saveCache(); }               // write what's remembered to disk now
 
     static Decks::Analysis analyseFile (PadRomplerProcessor& p, const juce::File& f, double& seconds, SamplePtr* keep = nullptr);
     static juce::File cacheFile();
@@ -155,6 +160,12 @@ private:
     bool loading = false, dragOver = false;
     juce::uint32 infoHold = 0;                         // a message shows until then
     void say (const juce::String& message);
+public:
+    // the song's sections, as shown (the deck has the same starts for the audio thread)
+    std::vector<SectionFinder::Part> sections;
+    void setSections (const std::vector<SectionFinder::Part>&);
+    std::atomic<float> sectionProgress { -1.0f };      // finding them: 0..1 (-1 = not)
+    juce::String sectionText() const;                  // "Chorus 2 - 6 bars left"
 };
 
 // ---- The Decks tab.
@@ -170,6 +181,8 @@ public:
     void loadTrack (int deck, const juce::File& file);  // reads and analyses in the background
     void loadStems (int deck, const juce::Array<juce::File>& stems);   // background; only if the deck still has that track
     void splitStems (int deck);                         // run the stem splitter on the deck's track
+    void findSections (int deck);                       // background: the song's sections from the deck's stems (then remembered)
+    bool findingSections() const { return analyser.getNumJobs() > 0; }
     void focusDeck (int deck);                          // the learned platter / Cut drive this deck
     void saveGrid (int deck);                           // remember deck's grid with its track
     int focusedDeck() const { return focus; }
@@ -196,6 +209,8 @@ private:
     PadRomplerProcessor& proc;
     TrackLibrary library { proc };
     juce::ThreadPool loader { juce::ThreadPoolOptions{}.withThreadName ("FlipKit64 deck loader").withNumberOfThreads (1) };
+    juce::ThreadPool analyser { juce::ThreadPoolOptions{}.withThreadName ("FlipKit64 sections").withNumberOfThreads (1) };
+    std::atomic<bool> closing { false };
     int focus = 0;
 
     // mixer

@@ -636,6 +636,7 @@ PadRomplerEditor::PadRomplerEditor (PadRomplerProcessor& p)
     proc.scratchPlatterMsg = settings->getIntValue ("scratchPlatter", 0);
     proc.scratchCutMsg = settings->getIntValue ("scratchCut", 0);
     proc.searchKnobMsg = settings->getIntValue ("searchKnob", 0);
+    proc.sectionKnobMsg = settings->getIntValue ("sectionKnob", 0);
     proc.scratchSensitivity = (float) jlimit (0.25, 8.0, settings->getDoubleValue ("scratchSensitivity", 1.0));
     smartSort = settings->getBoolValue ("smartSort", true);
     proc.easyLayout = jlimit (0, 2, settings->getIntValue ("easyLayout", 0));
@@ -1238,6 +1239,7 @@ void PadRomplerEditor::scratchControlsChanged()
         settings->setValue ("scratchPlatter", proc.scratchPlatterMsg.load());
         settings->setValue ("scratchCut", proc.scratchCutMsg.load());
         settings->setValue ("searchKnob", proc.searchKnobMsg.load());
+        settings->setValue ("sectionKnob", proc.sectionKnobMsg.load());
         settings->setValue ("scratchSensitivity", (double) proc.scratchSensitivity.load());
         settings->saveIfNeeded();
     }
@@ -1261,6 +1263,12 @@ void PadRomplerEditor::learnScratchControl (int which)
     else if (which == PadRomplerProcessor::learnSearchAbs)
         msg = "Turn the knob that should search through the song.\n\n"
               "On the Decks tab it moves the deck you last clicked a bar per step, staying in time.";
+    else if (which == PadRomplerProcessor::learnSection)
+        msg = "Turn the endless knob or jog wheel that should jump between the song's sections (intro, verse, chorus...), a click forwards.\n\n"
+              "On the Decks tab it moves the deck you last clicked a section per click, landing in time.";
+    else if (which == PadRomplerProcessor::learnSectionAbs)
+        msg = "Turn the knob that should jump between the song's sections (intro, verse, chorus...).\n\n"
+              "On the Decks tab it moves the deck you last clicked a section per few steps, landing in time.";
     else return;
     scratchLearnSeen = proc.scratchLearned.load();
     proc.scratchLearn = which;

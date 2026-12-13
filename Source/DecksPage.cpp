@@ -32,6 +32,7 @@ TrackLibrary::TrackLibrary (PadRomplerProcessor& p) : Thread ("FlipKit64 tracks"
 TrackLibrary::~TrackLibrary()
 {
     stopThread (6000);
+    saveCache();
 }
 
 File TrackLibrary::cacheFile()
@@ -91,6 +92,7 @@ void TrackLibrary::remember (const File& f, const Decks::Analysis& a, double sec
         const var old = o->getProperty (f.getFullPathName());
         if (old.hasProperty ("stems")) e->setProperty ("stems", old.getProperty ("stems", var()));
         if (old.hasProperty ("cues")) e->setProperty ("cues", old.getProperty ("cues", var()));
+        if (old.hasProperty ("sections")) e->setProperty ("sections", old.getProperty ("sections", var()));
         o->setProperty (f.getFullPathName(), var (e));
     }
 }
@@ -105,6 +107,7 @@ void TrackLibrary::rememberStems (const File& track, const Array<File>& stems)
     Array<var> paths;
     for (auto& f : stems) paths.add (f.getFullPathName());
     e.getDynamicObject()->setProperty ("stems", paths);
+    saveCache();
 }
 
 void TrackLibrary::rememberCues (const File& track, const std::array<double, 8>& cues)
@@ -117,6 +120,7 @@ void TrackLibrary::rememberCues (const File& track, const std::array<double, 8>&
     Array<var> arr;
     for (double c : cues) arr.add (c);
     e.getDynamicObject()->setProperty ("cues", arr);
+    saveCache();
 }
 
 std::array<double, 8> TrackLibrary::cuesFor (const File& track) const
@@ -128,6 +132,33 @@ std::array<double, 8> TrackLibrary::cuesFor (const File& track) const
         if (auto* arr = o->getProperty (track.getFullPathName()).getProperty ("cues", var()).getArray())
             for (int i = 0; i < jmin (8, arr->size()); ++i) out[(size_t) i] = (double) (*arr)[i];
     return out;
+}
+
+void TrackLibrary::rememberSections (const File& track, const std::vector<SectionFinder::Part>& parts)
+{
+    const ScopedLock sl (lock);
+    auto* o = cache.getDynamicObject();
+    if (o == nullptr) return;
+    var e = o->getProperty (track.getFullPathName());
+    if (! e.isObject()) { e = var (new DynamicObject()); o->setProperty (track.getFullPathName(), e); }
+    Array<var> arr;
+    for (auto& p : parts) { Array<var> one; one.add (p.start); one.add (p.label); arr.add (var (one)); }
+    e.getDynamicObject()->setProperty ("sections", arr);
+    saveCache();
+}
+
+bool TrackLibrary::sectionsFor (const File& track, std::vector<SectionFinder::Part>& parts) const
+{
+    parts.clear();
+    const ScopedLock sl (lock);
+    auto* o = cache.getDynamicObject();
+    if (o == nullptr) return false;
+    auto* arr = o->getProperty (track.getFullPathName()).getProperty ("sections", var()).getArray();
+    if (arr == nullptr) return false;
+    for (auto& one : *arr)
+        if (auto* pair = one.getArray(); pair != nullptr && pair->size() == 2)
+            parts.push_back ({ (double) (*pair)[0], jlimit (0, SongSections::numLabels - 1, (int) (*pair)[1]) });
+    return true;
 }
 
 Array<File> TrackLibrary::stemsFor (const File& track) const
@@ -277,7 +308,7 @@ DeckView::DeckView (DecksPage& p, EditorContext& c, int i)
     loopLabel.setJustificationType (Justification::centredRight);
     styleButton (splitButton);
     addAndMakeVisible (splitButton);
-    splitButton.setTooltip ("Split this track into drums, bass, vocals, guitar, piano and the rest, so you can mute them (takes a few minutes; remembered with the track)");
+    splitButton.setTooltip ("Split this track into drums, bass, vocals, guitar, piano and the rest, so you can mute them, and find its sections (intro, verse, chorus...). Takes a few minutes; remembered with the track");
     splitButton.onClick = [this] { page.focusDeck (index); page.splitStems (index); };
     styleLabel (gridLabel, 10.5f);
     gridLabel.setText ("GRID", dontSendNotification);
@@ -449,6 +480,11 @@ void DeckView::trackChanged()
     peaks.clear();
     trackSeconds = 0.0;
     taps.reset();
+    {   // its sections, if they've been found before
+        std::vector<SectionFinder::Part> parts;
+        if (auto t = deck.track()) page.getLibrary().sectionsFor (t->file, parts);
+        setSections (parts);
+    }
     if (auto t = deck.track())
     {
         const auto& a = t->audio;
@@ -481,8 +517,37 @@ String DeckView::infoText() const
     const double tb = deck.bpm.load(), now = deck.tempoNow.load();
     String s = tb >= 20.0 ? String (now > 0.0 ? now : tb, 1) + " BPM" + (std::abs (now - tb) > 0.05 && now > 0.0 ? "  (track " + String (tb, 2) + ")" : String())
                           : String ("Tempo ?  (play it and TAP along)");
-    return "Bar " + Decks::Grid::barBeat (deck.posSec.load(), tb, deck.beatOffset.load()) + "    " + s
+    const String part = sectionText();
+    return "Bar " + Decks::Grid::barBeat (deck.posSec.load(), tb, deck.beatOffset.load()) + (part.isEmpty() ? String() : "  " + part) + "    " + s
            + "    " + timeText (deck.posSec.load()) + " / " + timeText (trackSeconds);
+}
+
+void DeckView::setSections (const std::vector<SectionFinder::Part>& parts)
+{
+    sections = parts;
+    std::vector<std::pair<double, int>> starts;
+    for (auto& p : parts) starts.push_back ({ p.start, p.label });
+    deck.setSections (starts);
+    overview.repaint(); zoom.repaint();
+}
+
+String DeckView::sectionText() const
+{
+    if (sections.empty()) return {};
+    const double pos = deck.posSec.load();
+    int i = 0;
+    while (i + 1 < (int) sections.size() && sections[(size_t) i + 1].start <= pos + 1e-3) ++i;
+    const double end = i + 1 < (int) sections.size() ? sections[(size_t) i + 1].start : trackSeconds;
+    const double tb = deck.bpm.load();
+    String left;
+    if (tb >= 20.0)
+    {
+        const double bar = Decks::Grid::beatsPerBar * Decks::Grid::beatLen (tb);
+        const int bars = (int) std::ceil ((end - pos) / bar - 1e-6);
+        left = String (bars) + (bars == 1 ? " bar left" : " bars left");
+    }
+    else left = String ((int) std::ceil (end - pos)) + " s left";
+    return "[" + SectionFinder::numberedName (sections, i) + ", " + left + "]";
 }
 
 double DeckView::snapped (double t) const
@@ -568,7 +633,9 @@ void DeckView::tick()
         for (int c = 0; c < Decks::Deck::numHotCues && ! changed; ++c) changed = deck.hotCue[c].load() != shownCues[(size_t) c];
         if (changed) cuesChanged();
     }
-    if (Time::getMillisecondCounter() > infoHold) info.setText (infoText(), dontSendNotification);
+    if (const float sp = sectionProgress.load(); sp >= 0.0f && Time::getMillisecondCounter() > infoHold)
+        info.setText ("Finding the song's sections...  " + String (roundToInt (sp * 100.0f)) + " %", dontSendNotification);
+    else if (Time::getMillisecondCounter() > infoHold) info.setText (infoText(), dontSendNotification);
     if (deck.live.load()) { overview.repaint(); zoom.repaint(); platter.repaint(); }
     repaint (getLocalBounds().removeFromBottom (4));
 }
@@ -753,6 +820,31 @@ void DeckView::Wave::paint (Graphics& g)
         g.setColour (! zoomed && ta < pos ? col.withAlpha (0.45f) : col.withAlpha (0.9f));
         g.drawVerticalLine (x, mid - mx * h, mid + mx * h);
     }
+    // the song's sections: a coloured band along the top, named; faintly tinted behind the waveform
+    if (! view.sections.empty())
+    {
+        const float band = zoomed ? 14.0f : 13.0f;
+        const auto& parts = view.sections;
+        for (int i = 0; i < (int) parts.size(); ++i)
+        {
+            const double a = parts[(size_t) i].start, b = i + 1 < (int) parts.size() ? parts[(size_t) i + 1].start : view.trackSeconds;
+            if (b < t0 || a > t0 + span) continue;
+            const float x0 = (float) ((jmax (a, t0) - t0) / span * w), x1 = (float) ((jmin (b, t0 + span) - t0) / span * w);
+            const Colour sc = SectionFinder::colour (parts[(size_t) i].label);
+            g.setColour (sc.withAlpha (0.10f));
+            g.fillRect (Rectangle<float> (x0, r.getY() + band, x1 - x0, r.getHeight() - band));
+            g.setColour (sc.withAlpha (0.85f));
+            g.fillRect (Rectangle<float> (x0, r.getY(), jmax (1.0f, x1 - x0 - 1.0f), band));
+            const String full = SectionFinder::numberedName (parts, i);
+            g.setColour (Colours::white);
+            g.setFont (Font (10.0f, Font::bold));
+            const int room = (int) (x1 - x0) - 4;
+            const String label = Font (10.0f, Font::bold).getStringWidth (full) <= room ? full
+                               : SectionFinder::shortName (parts[(size_t) i].label);
+            if (Font (10.0f, Font::bold).getStringWidth (label) <= room)
+                g.drawText (label, (int) x0 + 3, (int) r.getY(), room, (int) band, Justification::centredLeft);
+        }
+    }
     // the loop, shaded
     if (d.looping.load())
     {
@@ -797,7 +889,16 @@ void DeckView::Wave::mouseDown (const MouseEvent& e)
     if (view.trackSeconds <= 0.0) return;
     if (! zoomed)
     {
-        view.deck.seekReq = jlimit (0.0, view.trackSeconds, view.snapped (e.position.x / (double) getWidth() * view.trackSeconds));
+        const double t = e.position.x / (double) getWidth() * view.trackSeconds;
+        if (e.position.y < 14.0f && ! view.sections.empty())
+        {   // the section band: to the start of that section (in time when playing)
+            int i = 0;
+            while (i + 1 < (int) view.sections.size() && view.sections[(size_t) i + 1].start <= t) ++i;
+            view.page.focusDeck (view.index);
+            view.deck.sectionGoto = i;
+            return;
+        }
+        view.deck.seekReq = jlimit (0.0, view.trackSeconds, view.snapped (t));
         return;
     }
     dragLast = e.position.x;                            // close-up: grab the record by its waveform
@@ -820,6 +921,7 @@ void DeckView::Wave::mouseWheelMove (const MouseEvent& e, const MouseWheelDetail
     }
     if (steps == 0) return;
     view.page.focusDeck (view.index);
+    if (e.mods.isCommandDown() && ! view.sections.empty()) { view.proc.decks.sectionJump (view.index, steps); return; }   // Ctrl: a section a notch
     view.proc.decks.search (view.index, steps * (e.mods.isShiftDown() ? Decks::Grid::beatsPerBar : 1));
 }
 
@@ -1001,7 +1103,45 @@ DecksPage::~DecksPage()
 {
     proc.decks.focus = -1;
     proc.decksView = false;
+    closing = true;                                     // a section search stops at its next step
+    analyser.removeAllJobs (true, 20000);
     loader.removeAllJobs (true, 20000);
+}
+
+void DecksPage::findSections (int d)
+{
+    auto& dk = proc.decks.deck[d];
+    auto t = dk.track();
+    auto stems = dk.stems();
+    if (t == nullptr || stems == nullptr) return;
+    const File trackFile = t->file;
+    const double bpm = dk.bpm.load(), offset = dk.beatOffset.load();
+    auto* view = deckViews[d].get();
+    view->sectionProgress = 0.0f;
+    SafePointer<DecksPage> safe (this);
+    analyser.addJob ([this, d, stems, trackFile, bpm, offset, view, safe]
+    {
+        auto parts = SectionFinder::find (*stems, bpm, offset, [this, view] (float p)
+        {
+            view->sectionProgress = p;
+            return ! closing.load();
+        });
+        if (closing.load()) return;
+        MessageManager::callAsync ([safe, d, parts, trackFile]
+        {
+            if (safe == nullptr) return;
+            auto& v = *safe->deckViews[d];
+            v.sectionProgress = -1.0f;
+            if (parts.empty()) { v.say ("Couldn't find this track's sections"); return; }
+            safe->library.rememberSections (trackFile, parts);
+            auto& dk = safe->proc.decks.deck[d];
+            if (dk.track() != nullptr && dk.track()->file == trackFile)
+            {
+                v.setSections (parts);
+                v.say ("Found " + String ((int) parts.size()) + " sections");
+            }
+        });
+    });
 }
 
 void DecksPage::visibilityChanged()
@@ -1027,6 +1167,7 @@ void DecksPage::saveGrid (int d)
     Decks::Analysis a;
     a.bpm = dk.bpm.load(); a.beatOffset = dk.beatOffset.load(); a.key = dk.trackKey.load();
     library.remember (t->file, a, t->audio.getNumSamples() / t->sampleRate, dk.gridLocked.load());
+    library.flush();
 }
 
 void DecksPage::splitStems (int d)
@@ -1069,6 +1210,8 @@ void DecksPage::loadStems (int d, const Array<File>& files)
             for (auto& on : dk.stemOn) on = true;
             dk.setStems (set);
             safe->deckViews[d]->stemsChanged();
+            std::vector<SectionFinder::Part> known;
+            if (! safe->library.sectionsFor (trackFile, known)) safe->findSections (d);   // the stems are what it needs
         });
     });
 }

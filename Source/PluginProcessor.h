@@ -416,12 +416,14 @@ public:
     std::atomic<int> scratchCutMsg { 0 };        // learned cut control (fader CC or a pad/button note)
     std::atomic<float> scratchSensitivity { 1.0f };   // how far the record moves for a learned control
     std::atomic<int> searchKnobMsg { 0 };        // learned search knob (Scratch::code: an endless / jog CC, or an ordinary knob CC)
-    enum ScratchLearn { learnNone = 0, learnPlatter, learnPlatterJog, learnCut, learnSearch, learnSearchAbs };
+    std::atomic<int> sectionKnobMsg { 0 };       // learned section knob: a section per click (or per 4 steps of an ordinary knob)
+    enum ScratchLearn { learnNone = 0, learnPlatter, learnPlatterJog, learnCut, learnSearch, learnSearchAbs, learnSection, learnSectionAbs };
     std::atomic<int> scratchLearn { learnNone }; // next CC / pitch bend / note becomes this control
     std::atomic<int> scratchLearned { 0 };       // bumped each time one is taught
     // The search knob moves the focused deck (Decks tab) by whole bars: one bar per click of an endless knob,
     // or per step of an ordinary knob.
     int searchLastAbs = -1;                      // audio thread: an ordinary knob's last value
+    int sectionLastAbs = -1, sectionAbsSum = 0;  // audio thread: the same for the section knob
     // Read by the editor (platter drawing): where the deck's record is.
     std::atomic<bool> scratchLive { false };     // the deck has a record playing or held
     std::atomic<double> scratchPosSec { 0.0 };   // seconds from the cue (region start), in play direction
