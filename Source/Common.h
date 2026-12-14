@@ -61,7 +61,7 @@ struct EditorContext
     virtual void velocityModeChanged (int) {}
     virtual void learnPadNotes (int /*firstPad*/, bool /*inOrder*/) {}   // MIDI learn: teach pad notes from any controller
     virtual void padNotesChanged() {}                 // pad notes changed (reset or taught): save them
-    virtual void learnScratchControl (int /*PadRomplerProcessor::ScratchLearn*/) {}   // teach the platter or Cut
+    virtual void learnScratchControl (int /*PadRomplerProcessor::ScratchLearn*/, int /*set: 0 = the deck you click, 1 = A, 2 = B*/ = 0) {}   // teach the platter or Cut
     virtual void scratchControlsChanged() {}          // platter / Cut / sensitivity changed: save them
     virtual void midiLogChanged (bool) {}             // troubleshooting log on/off
     virtual juce::File midiLogFile() const { return {}; }       // a TempoPAD button was taught: save it

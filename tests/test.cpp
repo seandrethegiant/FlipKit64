@@ -2847,6 +2847,45 @@ int main (int, char** argv)
         const double s1 = A.posSec.load(); blocks (0.1);
         check (heldStill && A.posSec.load() - s1 > 0.07, "jog: without a touch sensor it lets go after the chosen 100 ms");
     }
+    {   // ---------------- a jog (and knobs) per deck: the left jog always deck A, the right one deck B
+        PadRomplerProcessor q; q.prepareToPlay (48000.0, 64);
+        AudioBuffer<float> b (2, 64); MidiBuffer m;
+        auto blocks = [&] (double secs) { for (int i = 0; i < (int) (secs * 48000 / 64); ++i) { m.clear(); q.processBlock (b, m); } };
+        auto send = [&] (const MidiMessage& msg) { m.clear(); m.addEvent (msg, 0); q.processBlock (b, m); };
+        auto& A = q.decks.deck[0]; auto& B = q.decks.deck[1];
+        A.setTrack (makeTone (60.0, 220.0f)); B.setTrack (makeTone (60.0, 330.0f));
+        A.bpm = 120.0; B.bpm = 120.0;
+        // learn them the way the menu does: the same CC and note on two channels (as many controllers send)
+        auto learn = [&] (int what, int set, const MidiMessage& msg) { q.scratchLearnSet = set; q.scratchLearn = what; send (msg); };
+        learn (PadRomplerProcessor::learnPlatterJog, 1, MidiMessage::controllerEvent (1, 33, 65));
+        learn (PadRomplerProcessor::learnPlatterJog, 2, MidiMessage::controllerEvent (2, 33, 65));
+        learn (PadRomplerProcessor::learnTouch, 1, MidiMessage::noteOn (1, 54, (uint8) 127)); send (MidiMessage::noteOff (1, 54));
+        learn (PadRomplerProcessor::learnTouch, 2, MidiMessage::noteOn (2, 54, (uint8) 127)); send (MidiMessage::noteOff (2, 54));
+        learn (PadRomplerProcessor::learnSearch, 2, MidiMessage::controllerEvent (1, 21, 65));
+        check (q.platterMsgs[1].load() == Scratch::code (Scratch::platterRelative64, 1, 33) && q.platterMsgs[2].load() == Scratch::code (Scratch::platterRelative64, 2, 33)
+               && q.touchMsgs[1].load() == Scratch::code (Scratch::cutNote, 1, 54) && q.touchMsgs[2].load() == Scratch::code (Scratch::cutNote, 2, 54)
+               && q.scratchPlatterMsg.load() == 0 && q.searchMsgs[2].load() != 0 && q.searchKnobMsg.load() == 0,
+               "per deck: deck A's and deck B's jogs, touch sensors and a search knob learned into their own sets");
+        q.decks.focus = 0;                                            // deck A clicked last: deck B's jog must still be deck B's
+        A.playing = true; B.playing = true; blocks (0.5);
+        send (MidiMessage::noteOn (2, 54, (uint8) 127)); blocks (0.3);   // touch the right jog
+        const double a0 = A.posSec.load(), b0 = B.posSec.load();
+        blocks (0.5);
+        check (A.posSec.load() - a0 > 0.45 && std::abs (B.posSec.load() - b0) < 0.002, "per deck: touching deck B's jog holds deck B, deck A plays on");
+        for (int i = 0; i < 64; ++i) send (MidiMessage::controllerEvent (2, 33, 66));   // a full turn (128 steps)
+        blocks (0.3);
+        check (std::abs (B.posSec.load() - b0 - Scratch::secondsPerTurn) < 0.05, "per deck: turning deck B's jog scratches deck B (" + String (B.posSec.load() - b0, 3) + " s)");
+        send (MidiMessage::noteOff (2, 54));
+        send (MidiMessage::noteOn (1, 54, (uint8) 127)); blocks (0.3);   // now the left jog
+        const double a1 = A.posSec.load(), b1 = B.posSec.load();
+        blocks (0.3);
+        check (std::abs (A.posSec.load() - a1) < 0.002 && B.posSec.load() - b1 > 0.25, "per deck: deck A's jog holds deck A, and deck B is going again");
+        send (MidiMessage::noteOff (1, 54)); blocks (0.2);
+        B.playing = false; blocks (0.1);
+        const double b2 = B.posSec.load();
+        send (MidiMessage::controllerEvent (1, 21, 65)); blocks (0.1);
+        check (std::abs (B.posSec.load() - b2 - 2.0) < 0.01, "per deck: deck B's search knob moves deck B a bar, whichever deck is clicked");
+    }
     {   // ---------------- colour themes
         using namespace UI;
         Theme t = themePresets()[4];   // Daylight

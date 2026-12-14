@@ -1086,153 +1086,128 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
     if (! (bend || cc || noteOn || noteOff)) return false;
     const int ch = msg.getChannel();
     const int number = cc ? msg.getControllerNumber() : (bend ? 0 : msg.getNoteNumber());
+    auto relative = [] (int type) { return type == Scratch::platterRelative || type == Scratch::platterRelative64; };
+    auto steps = [] (int type, int v) { return type == Scratch::platterRelative64 ? v - 64 : (v < 64 ? v : v - 128); };
+    auto chanOk = [ch] (int code) { const int c = (code >> 8) & 0xFF; return c == 0 || c == ch; };
+    auto isPlatter = [&] (int code)
+    {
+        const int type = code >> 16;
+        return code != 0 && chanOk (code) && ((type == Scratch::platterBend && bend) || (type != Scratch::platterBend && cc && number == (code & 0x7F)));
+    };
 
     const int learn = scratchLearn.load();
     if (learn != learnNone)
     {
-        if (learn == learnSearch && cc)
-        {   // an endless knob or jog wheel: small steps either side of 64, or of 0 (two's complement)
-            const int v = msg.getControllerValue();
-            searchKnobMsg = Scratch::code (v >= 40 && v <= 88 ? Scratch::platterRelative64 : Scratch::platterRelative, ch, number);
-        }
-        else if (learn == learnSearchAbs && cc)
-            searchKnobMsg = Scratch::code (Scratch::platterCC, ch, number);
-        else if (learn == learnSection && cc)
-        {
-            const int v = msg.getControllerValue();
-            sectionKnobMsg = Scratch::code (v >= 40 && v <= 88 ? Scratch::platterRelative64 : Scratch::platterRelative, ch, number);
-        }
-        else if (learn == learnSectionAbs && cc)
-            sectionKnobMsg = Scratch::code (Scratch::platterCC, ch, number);
-        else if (learn == learnTurn)
-        {   // counting one full turn of the jog wheel: its steps, either way (the editor's Done keeps the count)
-            const int pm = scratchPlatterMsg.load();
-            const int type = pm >> 16, pch = (pm >> 8) & 0xFF, pnum = pm & 0x7F;
-            if (pm != 0 && cc && (pch == 0 || pch == ch) && number == pnum
-                && (type == Scratch::platterRelative || type == Scratch::platterRelative64))
-            {
-                const int v = msg.getControllerValue();
-                scratchTurnCount.fetch_add (std::abs (type == Scratch::platterRelative64 ? v - 64 : (v < 64 ? v : v - 128)));
-                return true;
-            }
+        const int set = jlimit (0, numControlSets - 1, scratchLearnSet.load());
+        const int v = cc ? msg.getControllerValue() : 0;
+        const int relCode = v >= 40 && v <= 88 ? Scratch::platterRelative64 : Scratch::platterRelative;   // small steps either side of 64, or of 0
+        if (learn == learnTurn)
+        {   // counting one full turn of a learned jog wheel: its steps, either way (the editor's Done keeps the count)
+            for (auto& pm : platterMsgs)
+                if (const int code = pm.load(); isPlatter (code) && relative (code >> 16))
+                {
+                    scratchTurnCount.fetch_add (std::abs (steps (code >> 16, v)));
+                    return true;
+                }
             return false;
         }
-        else if (learn == learnTouch && (noteOn || (cc && msg.getControllerValue() > 0)))
-        {   // the touch sensor: ignore the jog's own turning while learning it
-            const int pm = scratchPlatterMsg.load();
-            if (cc && pm != 0 && number == (pm & 0x7F) && (((pm >> 8) & 0xFF) == 0 || ((pm >> 8) & 0xFF) == ch)) return true;
-            scratchTouchMsg = Scratch::code (cc ? Scratch::cutCC : Scratch::cutNote, ch, number);
+        if (learn == learnTouch)
+        {   // the touch sensor: a note, or a CC that's on while touched. Not the jog's own turning.
+            if (! (noteOn || (cc && v > 0))) return noteOff;
+            for (auto& pm : platterMsgs) if (cc && isPlatter (pm.load())) return true;
+            touchMsgs[set] = Scratch::code (cc ? Scratch::cutCC : Scratch::cutNote, ch, number);
         }
+        else if (learn == learnSearch && cc)       searchMsgs[set] = Scratch::code (relCode, ch, number);
+        else if (learn == learnSearchAbs && cc)    searchMsgs[set] = Scratch::code (Scratch::platterCC, ch, number);
+        else if (learn == learnSection && cc)      sectionMsgs[set] = Scratch::code (relCode, ch, number);
+        else if (learn == learnSectionAbs && cc)   sectionMsgs[set] = Scratch::code (Scratch::platterCC, ch, number);
         else if (learn == learnCut && (cc || noteOn))
             scratchCutMsg = Scratch::code (cc ? Scratch::cutCC : Scratch::cutNote, ch, number);
         else if (learn == learnPlatter && (cc || bend))
-            scratchPlatterMsg = Scratch::code (bend ? Scratch::platterBend : Scratch::platterCC, ch, number);
-        else if (learn == learnPlatterJog && cc)
-        {   // endless encoders send small steps either side of 64, or of 0 (two's complement)
-            const int v = msg.getControllerValue();
-            scratchPlatterMsg = Scratch::code (v >= 40 && v <= 88 ? Scratch::platterRelative64 : Scratch::platterRelative, ch, number);
-        }
+            platterMsgs[set] = Scratch::code (bend ? Scratch::platterBend : Scratch::platterCC, ch, number);
+        else if (learn == learnPlatterJog && cc)   platterMsgs[set] = Scratch::code (relCode, ch, number);
         else return noteOff;                                  // something else: ignore it (let go of a pad, etc.)
         scratchLearn = learnNone;
-        scratchLastAbs = -1;
-        searchLastAbs = (learn == learnSearchAbs && cc) ? msg.getControllerValue() : -1;   // the next step already counts
-        sectionLastAbs = (learn == learnSectionAbs && cc) ? msg.getControllerValue() : -1;
-        sectionAbsSum = 0;
+        auto& st = ctl[set];
+        st.lastAbs = -1;
+        st.searchLast = (learn == learnSearchAbs && cc) ? v : -1;   // the next step already counts
+        st.sectionLast = (learn == learnSectionAbs && cc) ? v : -1;
+        st.sectionSum = 0;
         scratchLearned.fetch_add (1);
         return true;
     }
 
-    if (const int sm = searchKnobMsg.load(); sm != 0 && cc)
+    // set 0 follows the deck you last clicked; 1 and 2 are decks A and B
+    auto deckOf = [this] (int set) { return set == 0 ? decks.focus.load() : set - 1; };
+
+    for (int set = 0; set < numControlSets; ++set)
     {
-        const int type = sm >> 16, sch = (sm >> 8) & 0xFF, snum = sm & 0x7F;
-        if ((sch == 0 || sch == ch) && number == snum)
+        auto& st = ctl[set];
+        if (const int sm = searchMsgs[set].load(); sm != 0 && cc && chanOk (sm) && number == (sm & 0x7F))
         {
-            const int v = msg.getControllerValue();
+            const int type = sm >> 16, v = msg.getControllerValue();
             int bars = 0;
-            if (type == Scratch::platterRelative64) bars = v - 64;
-            else if (type == Scratch::platterRelative) bars = v < 64 ? v : v - 128;
+            if (relative (type)) bars = steps (type, v);
             else
             {   // an ordinary knob: a bar per step; a big leap = picked up somewhere new (no jump)
-                if (searchLastAbs >= 0 && std::abs (v - searchLastAbs) <= 16) bars = v - searchLastAbs;
-                searchLastAbs = v;
+                if (st.searchLast >= 0 && std::abs (v - st.searchLast) <= 16) bars = v - st.searchLast;
+                st.searchLast = v;
             }
-            if (const int f = decks.focus.load(); f >= 0) decks.search (f, bars * Decks::Grid::beatsPerBar);
+            if (const int f = deckOf (set); f >= 0) decks.search (f, bars * Decks::Grid::beatsPerBar);
             return true;
         }
-    }
-
-    if (const int sm = sectionKnobMsg.load(); sm != 0 && cc)
-    {
-        const int type = sm >> 16, sch = (sm >> 8) & 0xFF, snum = sm & 0x7F;
-        if ((sch == 0 || sch == ch) && number == snum)
+        if (const int sm = sectionMsgs[set].load(); sm != 0 && cc && chanOk (sm) && number == (sm & 0x7F))
         {
-            const int v = msg.getControllerValue();
+            const int type = sm >> 16, v = msg.getControllerValue();
             int moves = 0;
-            if (type == Scratch::platterRelative64) moves = v - 64;
-            else if (type == Scratch::platterRelative) moves = v < 64 ? v : v - 128;
+            if (relative (type)) moves = steps (type, v);
             else
             {   // an ordinary knob: a section per 4 steps; a big leap = picked up somewhere new
-                if (sectionLastAbs >= 0 && std::abs (v - sectionLastAbs) <= 16) sectionAbsSum += v - sectionLastAbs;
-                sectionLastAbs = v;
-                moves = sectionAbsSum / 4;
-                sectionAbsSum -= moves * 4;
+                if (st.sectionLast >= 0 && std::abs (v - st.sectionLast) <= 16) st.sectionSum += v - st.sectionLast;
+                st.sectionLast = v;
+                moves = st.sectionSum / 4;
+                st.sectionSum -= moves * 4;
             }
-            if (const int f = decks.focus.load(); f >= 0 && moves != 0) decks.sectionJump (f, moves);
+            if (const int f = deckOf (set); f >= 0 && moves != 0) decks.sectionJump (f, moves);
             return true;
         }
-    }
-
-    if (const int tm = scratchTouchMsg.load(); tm != 0)
-    {
-        const int type = tm >> 16, tch = (tm >> 8) & 0xFF, tnum = tm & 0x7F;
-        if ((tch == 0 || tch == ch) && number == tnum
-            && ((type == Scratch::cutNote && (noteOn || noteOff)) || (type == Scratch::cutCC && cc)))
+        if (const int tm = touchMsgs[set].load(); tm != 0 && chanOk (tm) && number == (tm & 0x7F)
+            && (((tm >> 16) == Scratch::cutNote && (noteOn || noteOff)) || ((tm >> 16) == Scratch::cutCC && cc)))
         {
-            scratchTouchHeld = type == Scratch::cutNote ? noteOn : msg.getControllerValue() > 0;
-            if (! scratchTouchHeld) scratchMidiHandUntil = 0;     // finger off: let go now
+            st.touched = (tm >> 16) == Scratch::cutNote ? noteOn : msg.getControllerValue() > 0;
+            if (! st.touched) st.handUntil = 0;               // finger off: let go now
             return true;
         }
-    }
-
-    if (const int pm = scratchPlatterMsg.load(); pm != 0)
-    {
-        const int type = pm >> 16, pch = (pm >> 8) & 0xFF, pnum = pm & 0x7F;
-        const bool match = (pch == 0 || pch == ch)
-                            && ((type == Scratch::platterBend && bend) || (type != Scratch::platterBend && cc && number == pnum));
-        if (match)
+        if (const int pm = platterMsgs[set].load(); isPlatter (pm))
         {
+            const int type = pm >> 16;
             const double sens = scratchSensitivity.load();
             double move = 0.0;
             bool letGo = false;
-            if (type == Scratch::platterRelative || type == Scratch::platterRelative64)
-            {
-                const int v = msg.getControllerValue();
-                const int ticks = type == Scratch::platterRelative64 ? v - 64 : (v < 64 ? v : v - 128);
-                move = ticks * Scratch::secondsPerTurn / jmax (8, scratchTicksPerTurn.load()) * sens;   // one turn of the jog = one of the record
-            }
+            if (relative (type))
+                move = steps (type, msg.getControllerValue()) * Scratch::secondsPerTurn / jmax (8, scratchTicksPerTurn.load()) * sens;   // one turn of the jog = one of the record
             else
             {
                 const int range = bend ? 16383 : 127;
                 const int v = bend ? msg.getPitchWheelValue() : msg.getControllerValue();
-                if (bend && v == 8192 && scratchLastAbs >= 0 && std::abs (v - scratchLastAbs) > range / 8)
+                if (bend && v == 8192 && st.lastAbs >= 0 && std::abs (v - st.lastAbs) > range / 8)
                 {   // a touch strip springing back to the middle: the finger came off
                     letGo = true;
-                    scratchLastAbs = -1;
+                    st.lastAbs = -1;
                 }
-                else if (scratchLastAbs < 0 || std::abs (v - scratchLastAbs) > range / 4)
-                    scratchLastAbs = v;                       // finger put down somewhere new: grab, don't jump
+                else if (st.lastAbs < 0 || std::abs (v - st.lastAbs) > range / 4)
+                    st.lastAbs = v;                           // finger put down somewhere new: grab, don't jump
                 else
                 {
-                    move = (v - scratchLastAbs) / (double) range * Scratch::midiSpan * sens;
-                    scratchLastAbs = v;
+                    move = (v - st.lastAbs) / (double) range * Scratch::midiSpan * sens;
+                    st.lastAbs = v;
                 }
             }
-            if (letGo) scratchMidiHandUntil = 0;
+            if (letGo) st.handUntil = 0;
             else
-            {
-                scratchMidiMove += move;
-                // held while it moves (and, with a touch sensor, for as long as it is touched)
-                scratchMidiHandUntil = sampleClock + pos + (int64) (scratchLetGoMs.load() * 0.001 * hostRate);
+            {   // held while it moves (and, with a touch sensor, for as long as it is touched)
+                st.move += move;
+                st.handUntil = sampleClock + pos + (int64) (scratchLetGoMs.load() * 0.001 * hostRate);
             }
             return true;
         }
@@ -1240,8 +1215,8 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
 
     if (const int cm = scratchCutMsg.load(); cm != 0)
     {
-        const int type = cm >> 16, cch = (cm >> 8) & 0xFF, cnum = cm & 0x7F;
-        if (cch == 0 || cch == ch)
+        const int type = cm >> 16, cnum = cm & 0x7F;
+        if (chanOk (cm))
         {
             if (type == Scratch::cutCC && cc && number == cnum) { scratchFader = Scratch::faderGain (msg.getControllerValue()); return true; }
             if (type == Scratch::cutNote && (noteOn || noteOff) && number == cnum) { scratchCutNote = noteOn; return true; }
@@ -1253,13 +1228,18 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
 // Once per block, before rendering: who holds the deck's record, where it's being moved to, and the Cut.
 void PadRomplerProcessor::scratchBlock (int numSamples)
 {
-    const bool midiHand = scratchTouchHeld || scratchMidiHandUntil > sampleClock - numSamples;
-    const bool toDeck = decks.focus.load() >= 0;          // the Decks tab has a deck in focus: the learned platter is its
-    deckMidiMove = toDeck ? scratchMidiMove : 0.0;
-    deckMidiHand = toDeck && midiHand;
-    const double move = scratchUiMove.exchange (0.0) + (toDeck ? 0.0 : scratchMidiMove);
-    scratchMidiMove = 0.0;
-    const bool hand = scratchHand.load() || (midiHand && ! toDeck);
+    bool held[numControlSets];
+    for (int set = 0; set < numControlSets; ++set) held[set] = ctl[set].touched || ctl[set].handUntil > sampleClock - numSamples;
+    const int focus = decks.focus.load();
+    const bool toDeck = focus >= 0;                        // the Decks tab has a deck in focus: set 0's platter is its
+    for (int d = 0; d < Decks::numDecks; ++d)
+    {   // each deck: its own set, plus set 0 when it's the one in focus
+        deckMidiMove[d] = ctl[d + 1].move + (focus == d ? ctl[0].move : 0.0);
+        deckMidiHand[d] = held[d + 1] || (focus == d && held[0]);
+    }
+    const double move = scratchUiMove.exchange (0.0) + (toDeck ? 0.0 : ctl[0].move);
+    for (auto& st : ctl) st.move = 0.0;
+    const bool hand = scratchHand.load() || (held[0] && ! toDeck);
     scratchCutTarget = (scratchCutButton.load() || scratchCutNote) ? 0.0f : scratchFader;
     scratchCutLevel = scratchCutTarget;
 

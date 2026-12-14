@@ -154,7 +154,7 @@ static inline float hermite (const float* d, int n, double pos)
 }
 
 void Engine::render (float* L, float* R, int n, bool running, double masterBeat0, double masterBpm,
-                     double midiMove, bool midiHand, float cutTarget)
+                     const double* midiMove, const bool* midiHand, float cutTarget)
 {
     const double bps = jmax (1.0, masterBpm) / 60.0 / hostRate;
     const double beat0 = running ? masterBeat0 : freeBeat;
@@ -163,7 +163,7 @@ void Engine::render (float* L, float* R, int n, bool running, double masterBeat0
     const int f = focus.load();
     for (int i = 0; i < numDecks; ++i)
         renderDeck (deck[i], i, L, R, n, beat0, bps, masterBpm,
-                    f == i ? midiMove : 0.0, f == i && midiHand, f == i ? cutTarget : 1.0f, i == 0 ? gA : gB);
+                    midiMove != nullptr ? midiMove[i] : 0.0, midiHand != nullptr && midiHand[i], f == i ? cutTarget : 1.0f, i == 0 ? gA : gB);
 }
 
 void Engine::renderDeck (Deck& d, int, float* L, float* R, int n, double beat0, double bps,

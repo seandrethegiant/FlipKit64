@@ -638,6 +638,14 @@ PadRomplerEditor::PadRomplerEditor (PadRomplerProcessor& p)
     proc.searchKnobMsg = settings->getIntValue ("searchKnob", 0);
     proc.sectionKnobMsg = settings->getIntValue ("sectionKnob", 0);
     proc.scratchTouchMsg = settings->getIntValue ("scratchTouch", 0);
+    for (int set = 1; set < PadRomplerProcessor::numControlSets; ++set)
+    {   // deck A's and deck B's own controls
+        const String d = set == 1 ? "A" : "B";
+        proc.platterMsgs[set] = settings->getIntValue ("platter" + d, 0);
+        proc.touchMsgs[set] = settings->getIntValue ("touch" + d, 0);
+        proc.searchMsgs[set] = settings->getIntValue ("search" + d, 0);
+        proc.sectionMsgs[set] = settings->getIntValue ("section" + d, 0);
+    }
     proc.scratchTicksPerTurn = jlimit (8, 4096, settings->getIntValue ("scratchTicksPerTurn", 128));
     proc.scratchLetGoMs = (float) jlimit (40.0, 1000.0, settings->getDoubleValue ("scratchLetGoMs", Scratch::midiLetGoMs));
     proc.scratchSensitivity = (float) jlimit (0.25, 8.0, settings->getDoubleValue ("scratchSensitivity", 1.0));
@@ -1244,6 +1252,14 @@ void PadRomplerEditor::scratchControlsChanged()
         settings->setValue ("searchKnob", proc.searchKnobMsg.load());
         settings->setValue ("sectionKnob", proc.sectionKnobMsg.load());
         settings->setValue ("scratchTouch", proc.scratchTouchMsg.load());
+        for (int set = 1; set < PadRomplerProcessor::numControlSets; ++set)
+        {
+            const String d = set == 1 ? "A" : "B";
+            settings->setValue ("platter" + d, proc.platterMsgs[set].load());
+            settings->setValue ("touch" + d, proc.touchMsgs[set].load());
+            settings->setValue ("search" + d, proc.searchMsgs[set].load());
+            settings->setValue ("section" + d, proc.sectionMsgs[set].load());
+        }
         settings->setValue ("scratchTicksPerTurn", proc.scratchTicksPerTurn.load());
         settings->setValue ("scratchLetGoMs", (double) proc.scratchLetGoMs.load());
         settings->setValue ("scratchSensitivity", (double) proc.scratchSensitivity.load());
@@ -1252,8 +1268,9 @@ void PadRomplerEditor::scratchControlsChanged()
     padsPage.scratchPanel.refresh();
 }
 
-void PadRomplerEditor::learnScratchControl (int which)
+void PadRomplerEditor::learnScratchControl (int which, int set)
 {
+    proc.scratchLearnSet = jlimit (0, PadRomplerProcessor::numControlSets - 1, set);
     String msg;
     if (which == PadRomplerProcessor::learnPlatter)
         msg = "Move the knob, touch strip or pitch bend that should scratch the record.\n\n"
@@ -1286,19 +1303,22 @@ void PadRomplerEditor::learnScratchControl (int which)
     proc.scratchTurnCount = 0;
     turnShown = 0;
     proc.scratchLearn = which;
-    scratchLearnWindow = std::make_unique<AlertWindow> ("Controller", msg, MessageBoxIconType::NoIcon, this);
+    const String title = set == 1 ? "Controller: deck A" : set == 2 ? "Controller: deck B" : "Controller";
+    if (set > 0 && which != PadRomplerProcessor::learnTurn && which != PadRomplerProcessor::learnCut)
+        msg << "\n\nThis one is for deck " << (set == 1 ? "A" : "B") << " only, whichever deck you click.";
+    scratchLearnWindow = std::make_unique<AlertWindow> (title, msg, MessageBoxIconType::NoIcon, this);
     if (which == PadRomplerProcessor::learnTurn)
     {
         scratchLearnWindow->addButton ("Done", 1, KeyPress (KeyPress::returnKey));
         scratchLearnWindow->addButton ("Start again", 2);
     }
     scratchLearnWindow->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
-    scratchLearnWindow->enterModalState (true, ModalCallbackFunction::create ([this, which] (int result)
+    scratchLearnWindow->enterModalState (true, ModalCallbackFunction::create ([this, which, set] (int result)
     {
         if (which == PadRomplerProcessor::learnTurn && result == 2)
         {   // count again from zero
             scratchLearnWindow.reset();
-            learnScratchControl (which);
+            learnScratchControl (which, set);
             return;
         }
         if (which == PadRomplerProcessor::learnTurn && result == 1)

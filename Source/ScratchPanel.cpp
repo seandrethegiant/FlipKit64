@@ -211,16 +211,49 @@ String ScratchPanel::describeSearch (int code)
 void ScratchPanel::showControllerMenu (EditorContext& ctx, Component& target, std::function<void()> after)
 {
     auto& proc = ctx.getProc();
+    using P = PadRomplerProcessor;
+    // each set of controls (the deck you click, deck A, deck B) has its own submenu: ids 1000 + set * 100 + item
+    auto setMenu = [&proc] (int set)
+    {
+        const int base = 1000 + set * 100;
+        PopupMenu m;
+        m.addSectionHeader ("Record (scratching)");
+        m.addItem (base + 1, "Learn a knob, touch strip or pitch bend...");
+        m.addItem (base + 2, "Learn a jog wheel or endless knob...");
+        m.addItem (base + 3, "Learn the jog wheel's touch sensor...");
+        m.addItem (base + 4, "Forget the record control  (" + describePlatter (proc.platterMsgs[set].load()) + ")", proc.platterMsgs[set].load() != 0);
+        m.addItem (base + 5, "Forget the touch sensor  (" + describeCut (proc.touchMsgs[set].load()) + ")", proc.touchMsgs[set].load() != 0);
+        m.addSectionHeader ("Search (a bar per click)");
+        m.addItem (base + 6, "Learn an endless knob or jog wheel...");
+        m.addItem (base + 7, "Learn an ordinary knob...");
+        m.addItem (base + 8, "Forget it  (" + describeSearch (proc.searchMsgs[set].load()) + ")", proc.searchMsgs[set].load() != 0);
+        m.addSectionHeader ("Sections (verse, chorus...: a section per click)");
+        m.addItem (base + 9, "Learn an endless knob or jog wheel...");
+        m.addItem (base + 10, "Learn an ordinary knob...");
+        m.addItem (base + 11, "Forget it  (" + describeSearch (proc.sectionMsgs[set].load()) + ")", proc.sectionMsgs[set].load() != 0);
+        return m;
+    };
+    auto summary = [&proc] (int set)
+    {
+        StringArray what;
+        if (proc.platterMsgs[set].load() != 0) what.add ((proc.platterMsgs[set].load() >> 16) == Scratch::platterRelative
+                                                         || (proc.platterMsgs[set].load() >> 16) == Scratch::platterRelative64 ? "jog" : "record");
+        if (proc.touchMsgs[set].load() != 0) what.add ("touch");
+        if (proc.searchMsgs[set].load() != 0) what.add ("search");
+        if (proc.sectionMsgs[set].load() != 0) what.add ("sections");
+        return what.isEmpty() ? String() : "  (" + what.joinIntoString (", ") + ")";
+    };
+
     PopupMenu m;
-    m.addSectionHeader ("Record (scratching)");
-    m.addItem (1, "Learn a knob, touch strip or pitch bend...");
-    m.addItem (2, "Learn a jog wheel or endless knob...");
-    m.addItem (3, "Forget it  (" + describePlatter (proc.scratchPlatterMsg.load()) + ")", proc.scratchPlatterMsg.load() != 0);
-    const int ptype = proc.scratchPlatterMsg.load() >> 16;
-    const bool jog = proc.scratchPlatterMsg.load() != 0 && (ptype == Scratch::platterRelative || ptype == Scratch::platterRelative64);
-    m.addItem (14, "Match one turn of the jog wheel...  (" + String (proc.scratchTicksPerTurn.load()) + " steps a turn)", jog);
-    m.addItem (12, "Learn the jog wheel's touch sensor...");
-    m.addItem (13, "Forget the touch sensor  (" + describeCut (proc.scratchTouchMsg.load()) + ")", proc.scratchTouchMsg.load() != 0);
+    m.addSectionHeader ("Controls");
+    m.addSubMenu ("The deck you click, and Scratch pads" + summary (0), setMenu (0));
+    m.addSubMenu ("Deck A only (e.g. the left jog)" + summary (1), setMenu (1));
+    m.addSubMenu ("Deck B only (e.g. the right jog)" + summary (2), setMenu (2));
+    bool anyJog = false;
+    for (auto& pm : proc.platterMsgs)
+        if (const int t = pm.load() >> 16; pm.load() != 0 && (t == Scratch::platterRelative || t == Scratch::platterRelative64)) anyJog = true;
+    m.addSectionHeader ("Jog wheels");
+    m.addItem (14, "Match one turn of the jog wheel...  (" + String (proc.scratchTicksPerTurn.load()) + " steps a turn)", anyJog);
     PopupMenu sens;
     const float sNow = proc.scratchSensitivity.load();
     const float choices[] = { 0.5f, 0.75f, 0.9f, 1.0f, 1.1f, 1.25f, 1.5f, 2.0f, 4.0f };
@@ -234,38 +267,39 @@ void ScratchPanel::showControllerMenu (EditorContext& ctx, Component& target, st
     const float waits[] = { 60.0f, 100.0f, 150.0f, 250.0f, 400.0f };
     for (int i = 0; i < 5; ++i)
         letGo.addItem (40 + i, String ((int) waits[i]) + " ms" + (waits[i] == 250.0f ? "  (standard)" : ""), true, std::abs (lNow - waits[i]) < 0.5f);
-    m.addSubMenu ("Without a touch sensor: let go after it stops for", letGo, proc.scratchTouchMsg.load() == 0);
+    m.addSubMenu ("Without a touch sensor: let go after it stops for", letGo);
     m.addSectionHeader ("Cut");
     m.addItem (4, "Learn a fader, or a pad or button to hold...");
     m.addItem (5, "Forget it  (" + describeCut (proc.scratchCutMsg.load()) + ")", proc.scratchCutMsg.load() != 0);
-    m.addSectionHeader ("Search (Decks: a bar per click)");
-    m.addItem (6, "Learn an endless knob or jog wheel...");
-    m.addItem (7, "Learn an ordinary knob...");
-    m.addItem (8, "Forget it  (" + describeSearch (proc.searchKnobMsg.load()) + ")", proc.searchKnobMsg.load() != 0);
-    m.addSectionHeader ("Sections (Decks: verse, chorus... a section per click)");
-    m.addItem (9, "Learn an endless knob or jog wheel...");
-    m.addItem (10, "Learn an ordinary knob...");
-    m.addItem (11, "Forget it  (" + describeSearch (proc.sectionKnobMsg.load()) + ")", proc.sectionKnobMsg.load() != 0);
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&target),
                      [&ctx, &proc, after, choices, waits] (int r)
     {
         if (r == 0) return;
-        if (r == 1) ctx.learnScratchControl (PadRomplerProcessor::learnPlatter);
-        else if (r == 2) ctx.learnScratchControl (PadRomplerProcessor::learnPlatterJog);
-        else if (r == 4) ctx.learnScratchControl (PadRomplerProcessor::learnCut);
-        else if (r == 6) ctx.learnScratchControl (PadRomplerProcessor::learnSearch);
-        else if (r == 7) ctx.learnScratchControl (PadRomplerProcessor::learnSearchAbs);
-        else if (r == 3) { proc.scratchPlatterMsg = 0; ctx.scratchControlsChanged(); }
+        if (r >= 1000)
+        {
+            const int set = (r - 1000) / 100, item = (r - 1000) % 100;
+            if (! isPositiveAndBelow (set, P::numControlSets)) return;
+            switch (item)
+            {
+                case 1:  ctx.learnScratchControl (P::learnPlatter, set); break;
+                case 2:  ctx.learnScratchControl (P::learnPlatterJog, set); break;
+                case 3:  ctx.learnScratchControl (P::learnTouch, set); break;
+                case 4:  proc.platterMsgs[set] = 0; ctx.scratchControlsChanged(); break;
+                case 5:  proc.touchMsgs[set] = 0; ctx.scratchControlsChanged(); break;
+                case 6:  ctx.learnScratchControl (P::learnSearch, set); break;
+                case 7:  ctx.learnScratchControl (P::learnSearchAbs, set); break;
+                case 8:  proc.searchMsgs[set] = 0; ctx.scratchControlsChanged(); break;
+                case 9:  ctx.learnScratchControl (P::learnSection, set); break;
+                case 10: ctx.learnScratchControl (P::learnSectionAbs, set); break;
+                case 11: proc.sectionMsgs[set] = 0; ctx.scratchControlsChanged(); break;
+                default: break;
+            }
+        }
+        else if (r == 4) ctx.learnScratchControl (P::learnCut);
         else if (r == 5) { proc.scratchCutMsg = 0; ctx.scratchControlsChanged(); }
-        else if (r == 8) { proc.searchKnobMsg = 0; ctx.scratchControlsChanged(); }
-        else if (r == 9) ctx.learnScratchControl (PadRomplerProcessor::learnSection);
-        else if (r == 10) ctx.learnScratchControl (PadRomplerProcessor::learnSectionAbs);
-        else if (r == 11) { proc.sectionKnobMsg = 0; ctx.scratchControlsChanged(); }
+        else if (r == 14) ctx.learnScratchControl (P::learnTurn);
         else if (r >= 20 && r < 20 + (int) (sizeof (choices) / sizeof (choices[0]))) { proc.scratchSensitivity = choices[r - 20]; ctx.scratchControlsChanged(); }
         else if (r >= 40 && r < 45) { proc.scratchLetGoMs = waits[r - 40]; ctx.scratchControlsChanged(); }
-        else if (r == 12) ctx.learnScratchControl (PadRomplerProcessor::learnTouch);
-        else if (r == 13) { proc.scratchTouchMsg = 0; ctx.scratchControlsChanged(); }
-        else if (r == 14) ctx.learnScratchControl (PadRomplerProcessor::learnTurn);
         if (after) after();
     });
 }

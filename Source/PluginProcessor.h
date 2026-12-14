@@ -412,17 +412,25 @@ public:
     void scratchMove (double seconds);           // editor: the platter turned by this much audio (+ = forwards)
     std::atomic<bool> scratchHand { false };     // editor: the mouse is holding the platter
     std::atomic<bool> scratchCutButton { false };// editor: Cut held (sound muted)
-    std::atomic<int> scratchPlatterMsg { 0 };    // learned platter control (Scratch::code), 0 = none
+    // Learned controls come in sets: set 0 moves whichever deck you last clicked (and the Scratch pads),
+    // set 1 always deck A, set 2 always deck B (a DJ controller's two jogs, or two knobs on a keyboard).
+    static constexpr int numControlSets = 3;
+    std::atomic<int> platterMsgs[numControlSets] {};   // learned platter control (Scratch::code), 0 = none
+    std::atomic<int> touchMsgs[numControlSets] {};     // its touch sensor (see scratchTouchMsg)
+    std::atomic<int> searchMsgs[numControlSets] {};    // search knob (an endless / jog CC, or an ordinary knob CC)
+    std::atomic<int> sectionMsgs[numControlSets] {};   // section knob: a section per click (or per 4 steps of an ordinary knob)
+    std::atomic<int>& scratchPlatterMsg = platterMsgs[0];
+    std::atomic<int>& searchKnobMsg = searchMsgs[0];
+    std::atomic<int>& sectionKnobMsg = sectionMsgs[0];
+    std::atomic<int> scratchLearnSet { 0 };      // which set the next learned control goes into
     std::atomic<int> scratchCutMsg { 0 };        // learned cut control (fader CC or a pad/button note)
     std::atomic<float> scratchSensitivity { 1.0f };   // how far the record moves for a learned control
-    std::atomic<int> searchKnobMsg { 0 };        // learned search knob (Scratch::code: an endless / jog CC, or an ordinary knob CC)
-    std::atomic<int> sectionKnobMsg { 0 };       // learned section knob: a section per click (or per 4 steps of an ordinary knob)
     enum ScratchLearn { learnNone = 0, learnPlatter, learnPlatterJog, learnCut, learnSearch, learnSearchAbs, learnSection, learnSectionAbs,
                         learnTouch, learnTurn };
     // A jog wheel's touch sensor (a note, or a CC that's on while touched): the record is held exactly while
     // it's touched, and let go the moment the finger comes off. Without one, a jog counts as let go once it
     // stops moving for scratchLetGoMs.
-    std::atomic<int> scratchTouchMsg { 0 };      // Scratch::code (cutNote / cutCC, channel, number); 0 = none
+    std::atomic<int>& scratchTouchMsg = touchMsgs[0];   // Scratch::code (cutNote / cutCC, channel, number); 0 = none
     std::atomic<float> scratchLetGoMs { (float) Scratch::midiLetGoMs };
     // How many steps one full turn of the learned jog wheel sends (FlipKit64 then turns the record once):
     // set by turning it once (learnTurn, counting into scratchTurnCount).
@@ -430,10 +438,18 @@ public:
     std::atomic<int> scratchTurnCount { 0 };
     std::atomic<int> scratchLearn { learnNone }; // next CC / pitch bend / note becomes this control
     std::atomic<int> scratchLearned { 0 };       // bumped each time one is taught
-    // The search knob moves the focused deck (Decks tab) by whole bars: one bar per click of an endless knob,
-    // or per step of an ordinary knob.
-    int searchLastAbs = -1;                      // audio thread: an ordinary knob's last value
-    int sectionLastAbs = -1, sectionAbsSum = 0;  // audio thread: the same for the section knob
+    // Audio thread: each control set's state. The search knob moves its deck by whole bars: one bar per click of
+    // an endless knob, or per step of an ordinary knob.
+    struct ControlState
+    {
+        int lastAbs = -1;                        // the platter's last absolute value (CC 0..127, bend 0..16383), -1 = none yet
+        juce::int64 handUntil = 0;               // sampleClock: the platter counts as held until then
+        bool touched = false;                    // its touch sensor is touched
+        double move = 0.0;                       // platter movement this block, seconds
+        int searchLast = -1;                     // an ordinary search knob's last value
+        int sectionLast = -1, sectionSum = 0;    // the same for the section knob
+    };
+    ControlState ctl[numControlSets];
     // Read by the editor (platter drawing): where the deck's record is.
     std::atomic<bool> scratchLive { false };     // the deck has a record playing or held
     std::atomic<double> scratchPosSec { 0.0 };   // seconds from the cue (region start), in play direction
@@ -661,11 +677,7 @@ private:
 
     // Scratch (audio thread)
     std::atomic<double> scratchUiMove { 0.0 };   // editor's platter movement since the last block, seconds
-    double scratchMidiMove = 0.0;                // learned platter movement this block, seconds
-    double deckMidiMove = 0.0; bool deckMidiHand = false;   // ...handed to the focused deck instead
-    juce::int64 scratchMidiHandUntil = 0;        // sampleClock: a learned platter counts as held until then
-    bool scratchTouchHeld = false;               // audio thread: the jog's touch sensor is touched
-    int scratchLastAbs = -1;                     // last absolute value (CC 0..127, bend 0..16383), -1 = none yet
+    double deckMidiMove[Decks::numDecks] {}; bool deckMidiHand[Decks::numDecks] {};   // learned platters, per deck
     bool scratchCutNote = false;                 // learned cut note held
     float scratchFader = 1.0f;                   // learned cut fader
     float scratchCutTarget = 1.0f;               // this block's cut (all Scratch voices)

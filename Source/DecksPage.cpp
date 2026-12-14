@@ -1035,8 +1035,8 @@ DecksPage::DecksPage (EditorContext& c) : ctx (c), proc (c.getProc())
     padMixerButton.setTooltip ("Turn the TempoPAD into a mixer: a fader per column (A volume, filter, vocals, music, then B), "
                                "the crossfader on the bottom row. Also the top-right pad of the third row; the bottom-right pad goes back");
     padMixerButton.onClick = [this] { proc.mixerView = ! proc.mixerView.load(); padMixerButton.setToggleState (proc.mixerView.load(), dontSendNotification); };
-    controllerButton.setTooltip ("Teach your controller: the record (scratching), Cut, and a search knob that moves the deck "
-                                 "you last clicked a bar per click. The mouse wheel over a waveform moves a beat per notch, a bar with Shift");
+    controllerButton.setTooltip ("Teach your controller: jog wheels (with their touch sensors), Cut, search and section knobs, "
+                                 "for the deck you last clicked or for deck A and deck B each. The mouse wheel over a waveform moves a beat per notch, a bar with Shift");
     controllerButton.onClick = [this] { ScratchPanel::showControllerMenu (ctx, controllerButton, {}); };
     quantizeButton.setToggleState (proc.decks.quantize.load(), dontSendNotification);
     quantizeButton.onClick = [this] { proc.decks.quantize = ! proc.decks.quantize.load(); quantizeButton.setToggleState (proc.decks.quantize.load(), dontSendNotification); };

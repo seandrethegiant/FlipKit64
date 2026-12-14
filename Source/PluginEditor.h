@@ -136,7 +136,7 @@ public:
     void midiLogChanged (bool on) override;
     void learnPadNotes (int firstPad, bool inOrder) override;
     void padNotesChanged() override;
-    void learnScratchControl (int which) override;
+    void learnScratchControl (int which, int set = 0) override;
     void scratchControlsChanged() override;
     std::unique_ptr<juce::AlertWindow> scratchLearnWindow;
     static juce::String turnMessage (int counted);       // the "turn it once" window's text

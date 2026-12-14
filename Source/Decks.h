@@ -234,7 +234,7 @@ namespace Decks
         // otherwise the decks keep their own clock at masterBpm. midiMove / midiHand / cut: learned controls
         // (they act on the focused deck).
         void render (float* L, float* R, int n, bool running, double masterBeat0, double masterBpm,
-                     double midiMove, bool midiHand, float cutTarget);
+                     const double* midiMove, const bool* midiHand, float cutTarget);   // learned platters: per deck
 
         double clockBeat() const { return freeBeat; }
 
