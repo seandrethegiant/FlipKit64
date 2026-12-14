@@ -640,7 +640,7 @@ void DeckView::tick()
     repaint (getLocalBounds().removeFromBottom (4));
 }
 
-void DeckView::doTap()
+void DeckView::doTap (double at)
 {
     page.focusDeck (index);
     if (deck.gridLocked.load()) { say ("The grid is locked"); return; }
@@ -650,7 +650,7 @@ void DeckView::doTap()
         return;
     }
     // tap against the track's own time: right whatever speed it plays at
-    if (taps.tap (deck.posSec.load()))
+    if (taps.tap (at >= 0.0 ? at : deck.posSec.load()))
     {
         const double b = taps.bpm();
         if (b >= 40.0 && b <= 250.0)
@@ -1042,11 +1042,7 @@ DecksPage::DecksPage (EditorContext& c) : ctx (c), proc (c.getProc())
     quantizeButton.setToggleState (proc.decks.quantize.load(), dontSendNotification);
     quantizeButton.onClick = [this] { proc.decks.quantize = ! proc.decks.quantize.load(); quantizeButton.setToggleState (proc.decks.quantize.load(), dontSendNotification); };
     masterTap.setTooltip ("Tap the master tempo (the decks' and the sequencer's)");
-    masterTap.onClick = [this]
-    {
-        if (masterTaps.tap (Time::getMillisecondCounterHiRes() * 0.001))
-            proc.internalBpm = jlimit (40.0, 250.0, std::round (masterTaps.bpm() * 10.0) / 10.0);
-    };
+    masterTap.onClick = [this] { tapMaster (Time::getMillisecondCounterHiRes() * 0.001); };
     masterDown.onClick = [this] { proc.internalBpm = jmax (40.0, std::round (proc.internalBpm.load()) - 1.0); };
     masterUp.onClick = [this] { proc.internalBpm = jmin (250.0, std::round (proc.internalBpm.load()) + 1.0); };
     styleLabel (masterLabel, 15.0f, text);
@@ -1372,8 +1368,20 @@ void DecksPage::paintCell (Graphics& g, int row, int col, int w, int h, bool)
     g.drawText (s, 6, 0, w - 8, h, col == 1 ? Justification::centredLeft : Justification::centred, true);
 }
 
+void DecksPage::tapMaster (double seconds)
+{
+    if (masterTaps.tap (seconds))
+        proc.internalBpm = jlimit (40.0, 250.0, std::round (masterTaps.bpm() * 10.0) / 10.0);
+}
+
 void DecksPage::timerCallback()
 {
+    // the TempoPAD's TAP pad: the deck you last clicked, or the master tempo
+    for (PadRomplerProcessor::PadTap t; proc.padTaps.pop (t);)
+    {
+        if (isPositiveAndBelow (t.deck, Decks::numDecks)) deckViews[t.deck]->doTap (t.time);
+        else tapMaster (t.time);
+    }
     for (auto& v : deckViews) v->tick();
     // master tempo: LUNA's when it plays, otherwise FlipKit's own
     const bool host = proc.hostPlaying.load();

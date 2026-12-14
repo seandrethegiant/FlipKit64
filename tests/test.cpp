@@ -2316,9 +2316,19 @@ int main (int, char** argv)
                 }
                 padNote (at (7, 7));
                 check (! q.mixerView.load(), "pad mixer: the bottom-right pad goes back to the deck controls");
-                padNote (at (2, 3));
-                check (! A.keylock.load() && ! B.keylock.load(), "deck pads: row 3 column 4 is keylock for both decks");
-                padNote (at (2, 3));
+                {   // row 3 column 4: TAP, for the deck in focus (or the master tempo)
+                    PadRomplerProcessor::PadTap t;
+                    while (q.padTaps.pop (t)) {}
+                    const bool kA = A.keylock.load(), kB = B.keylock.load();
+                    q.decks.focus = 0;
+                    padNote (at (2, 3));
+                    const bool deckTap = q.padTaps.pop (t) && t.deck == 0 && std::abs (t.time - A.posSec.load()) < 0.05;
+                    q.decks.focus = -1;
+                    padNote (at (2, 3));
+                    const bool masterTap = q.padTaps.pop (t) && t.deck == -1 && t.time > 0.0;
+                    check (deckTap && masterTap && A.keylock.load() == kA && B.keylock.load() == kB,
+                           "deck pads: row 3 column 4 is TAP: the deck in focus (at its track time), else the master tempo");
+                }
                 A.volume = 0.8f; B.volume = 0.8f; q.decks.crossfader = 0.0f; A.playing = false;
             }
             q.decksView = false;
@@ -2608,6 +2618,12 @@ int main (int, char** argv)
             for (int i = 0; i < (int) (3.0 * SR / BS); ++i) { m3.clear(); q3.processBlock (b3, m3); }
         }
         MessageManager::getInstance()->runDispatchLoopUntil (150);
+        {   // the TempoPAD's TAP pad on the master tempo: four taps half a second apart = 120 BPM
+            q3.internalBpm = 100.0;
+            for (int i = 0; i < 4; ++i) q3.padTaps.push ({ -1, 1000.0 + 0.5 * i });
+            MessageManager::getInstance()->runDispatchLoopUntil (120);
+            check (std::abs (q3.internalBpm.load() - 120.0) < 0.05, "tap pad: taps on the master tempo set it (" + String (q3.internalBpm.load(), 1) + " BPM)");
+        }
         check (dp->deckViews[0]->sectionText().startsWith ("[Intro, ") || dp->deckViews[0]->sectionText().startsWith ("[Verse 1, "),
                "sections ui: the deck says which section it's in (" + dp->deckViews[0]->sectionText() + ")");
         if (auto* dir = std::getenv ("FLIPKIT_SHOTS"))

@@ -183,7 +183,7 @@ namespace Lights
                         case 1:  out = scale (orange, 0.35f); break;
                         case 2:  out = d.sync ? rgb (0, 60, 127) : rgb (0, 8, 18); break;
                         default: out = col == 7 ? rgb (90, 90, 90)                        // the Pad mixer
-                                               : (d.keylock ? rgb (70, 0, 127) : rgb (10, 0, 18)); break;
+                                               : rgb (127, 100, 0); break;                    // TAP (flashes white when hit)
                     }
                 }
             }

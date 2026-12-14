@@ -923,10 +923,11 @@ bool PadRomplerProcessor::deckPad (int pad)
     if (row >= deckPadRows) return false;
     if (row == 2 && col == 7) { mixerView = true; hitCounter[pad].fetch_add (1, std::memory_order_relaxed); return true; }   // the Pad mixer
     if (row == 2 && col == 3)
-    {   // keylock, both decks together
+    {   // tap tempo: the deck you last clicked (against its track's time), or the master tempo
         hitCounter[pad].fetch_add (1, std::memory_order_relaxed);
-        const bool on = ! decks.deck[0].keylock.load();
-        for (auto& dk : decks.deck) dk.keylock = on;
+        const int f = decks.focus.load();
+        const bool toDeck = f >= 0 && decks.deck[f].track() != nullptr;
+        padTaps.push ({ toDeck ? f : -1, toDeck ? decks.deck[f].posSec.load() : Time::getMillisecondCounterHiRes() * 0.001 });
         return true;
     }
     auto& d = decks.deck[col < 4 ? 0 : 1];

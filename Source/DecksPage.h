@@ -137,7 +137,7 @@ public:
 private:
     friend class DecksPage;
     void refreshButtons();
-    void doTap();
+
     void gridEdited();                                 // remember the fixed grid with the track
     juce::String infoText() const;
     juce::Colour deckColour() const;
@@ -161,6 +161,7 @@ private:
     juce::uint32 infoHold = 0;                         // a message shows until then
     void say (const juce::String& message);
 public:
+    void doTap (double at = -1.0);                     // a tap (TAP, or the TempoPAD's TAP pad at this track time)
     // the song's sections, as shown (the deck has the same starts for the audio thread)
     std::vector<SectionFinder::Part> sections;
     void setSections (const std::vector<SectionFinder::Part>&);
@@ -182,6 +183,7 @@ public:
     void loadStems (int deck, const juce::Array<juce::File>& stems);   // background; only if the deck still has that track
     void splitStems (int deck);                         // run the stem splitter on the deck's track
     void findSections (int deck);                       // background: the song's sections from the deck's stems (then remembered)
+    void tapMaster (double seconds);                    // a tap on the master tempo (seconds on any steady clock)
     bool findingSections() const { return analyser.getNumJobs() > 0; }
     void focusDeck (int deck);                          // the learned platter / Cut drive this deck
     void saveGrid (int deck);                           // remember deck's grid with its track

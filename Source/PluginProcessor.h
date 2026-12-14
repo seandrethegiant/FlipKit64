@@ -462,7 +462,7 @@ public:
     // The Decks tab is showing: the TempoPAD's top three rows drive the decks (left half A, right half B):
     //   row 1  drums  bass   vocals        other
     //   row 2  guitar piano  instrumental  acapella
-    //   row 3  play   cue    sync          keylock (both) / Pad mixer (right half)
+    //   row 3  play   cue    sync          TAP (left half) / Pad mixer (right half)
     //   rows 4-5  hot cues 1-8 (empty: set it; set: jump there and play)
     //   row 6  loops of 1, 2, 4, 8 beats (the same again: off)
     // The rows below still play the pads.
@@ -470,7 +470,7 @@ public:
     static constexpr int deckPadRows = 6;
     static constexpr int loopSizes[4] = { 1, 2, 4, 8 };
     bool deckPad (int pad);                               // a pad press on the Decks tab: true = it was a deck control
-    // (row 3, far right: the Pad mixer; row 3, column 4: keylock for both decks)
+    // (row 3, far right: the Pad mixer; row 3, column 4: TAP, the deck in focus or the master tempo)
 
     // ---- Pad mixer (Decks tab): the whole TempoPAD becomes a mixer.
     //   columns 1-8, rows 1-7: A volume, A filter, A vocals, A music, B volume, B filter, B vocals, B music
@@ -548,6 +548,25 @@ public:
 
     // Hit indicators for the editor (set by audio thread, cleared by editor)
     std::atomic<uint32_t> hitCounter[PadLayout::numPads] {};
+    // Taps from the TempoPAD's TAP pad (Decks tab), for the editor to count: which deck (-1 = the master tempo)
+    // and when (that deck's track time, or the clock in seconds). One writer (the audio thread), one reader.
+    struct PadTap { int deck; double time; };
+    struct PadTaps
+    {
+        static constexpr int size = 32;
+        PadTap items[size] {};
+        std::atomic<int> written { 0 };
+        int read = 0;                                  // editor side
+        void push (PadTap t) { const int w = written.load (std::memory_order_relaxed); items[w % size] = t; written.store (w + 1, std::memory_order_release); }
+        bool pop (PadTap& t)
+        {
+            const int w = written.load (std::memory_order_acquire);
+            if (read >= w) return false;
+            if (w - read > size) read = w - size;      // fell behind: the oldest are gone
+            t = items[read % size]; ++read;
+            return true;
+        }
+    } padTaps;
     std::function<void()> onPadsChanged;   // editor refresh hook
 
     static juce::File recordingsFolder();
