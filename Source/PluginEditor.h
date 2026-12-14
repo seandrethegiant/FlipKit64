@@ -8,6 +8,7 @@
 #include "PreviewStrip.h"
 #include "ScratchPanel.h"
 #include "DecksPage.h"
+#include "PopOut.h"
 
 class PadsPage;
 
@@ -101,6 +102,7 @@ private:
 class PadRomplerEditor : public juce::AudioProcessorEditor,
                          public juce::DragAndDropContainer,
                          public EditorContext,
+                         public PopOutWindow::Host,
                          private juce::FileBrowserListener,
                          private juce::Timer
 {
@@ -155,6 +157,23 @@ public:
 
     void showTab (int tab);
     bool keyPressed (const juce::KeyPress&) override;
+
+    // ---- tabs in their own windows (other monitors): the page moves into a window and back
+    static constexpr int numTabs = 4;
+    void popOut (int tab);                           // open a tab in its own window
+    void dock (int tab);                             // back into the main window
+    bool isPoppedOut (int tab) const { return juce::isPositiveAndBelow (tab, numTabs) && popOuts[tab] != nullptr; }
+    PopOutWindow* popOutWindow (int tab) const { return isPoppedOut (tab) ? popOuts[tab].get() : nullptr; }
+    juce::Component* page (int tab);
+    static juce::String tabName (int tab);
+    void setPadsOwner (int tab);                     // the TempoPAD follows this page (the window used last)
+    int getPadsOwner() const { return padsOwner; }
+    bool pageHasPads (int tab) const override { return padsOwner == tab; }
+    void popOutClosed (int tab) override { dock (tab); }
+    void popOutActivated (int tab) override { setPadsOwner (tab); }
+    bool popOutKey (const juce::KeyPress& k) override { return keyPressed (k); }
+    void restorePopOuts();                           // reopen the windows open last time, where they were
+    void savePopOuts();
 
 private:
     void timerCallback() override;
@@ -215,7 +234,6 @@ private:
     SamplerPage samplerPage { *this };
     SequencerPage sequencerPage { *this };
     DecksPage decksPage { *this };
-    static constexpr int numTabs = 4;
     juce::TextButton tabButtons[numTabs] { juce::TextButton ("PADS"), juce::TextButton ("SAMPLER"), juce::TextButton ("SEQUENCER"),
                                            juce::TextButton ("DECKS") };
 
@@ -241,6 +259,30 @@ private:
     void doClear (int what);               // 1 = all pads, 2 = new kit
 
     juce::Rectangle<int> browserArea, contentArea;
+
+    std::unique_ptr<PopOutWindow> popOuts[numTabs];
+    PoppedOutNote poppedNote;                        // in the main window, where a popped-out tab was
+    int padsOwner = 0;
+    void applyPadsOwner();
+    void showTabMenu (int tab);                      // right-click a tab: its own window, full screen...
+    struct PopButton : public juce::Button           // next to the tabs: the current tab in its own window
+    {
+        PopButton() : juce::Button ("Pop out") {}
+        void paintButton (juce::Graphics&, bool over, bool down) override;
+    } popButton;
+    struct ClickWatcher : public juce::MouseListener  // which window was used last (the TempoPAD follows it)
+    {
+        explicit ClickWatcher (PadRomplerEditor& e) : ed (e) {}
+        void mouseDown (const juce::MouseEvent&) override;
+        PadRomplerEditor& ed;
+    } clickWatcher { *this };
+    struct TabMouse : public juce::MouseListener     // right-click on a tab button
+    {
+        TabMouse (PadRomplerEditor& e, int t) : ed (e), tab (t) {}
+        void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu()) ed.showTabMenu (tab); }
+        PadRomplerEditor& ed; int tab;
+    };
+    std::vector<std::unique_ptr<TabMouse>> tabMice;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PadRomplerEditor)
 };

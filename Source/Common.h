@@ -65,6 +65,9 @@ struct EditorContext
     virtual void scratchControlsChanged() {}          // platter / Cut / sensitivity changed: save them
     virtual void midiLogChanged (bool) {}             // troubleshooting log on/off
     virtual juce::File midiLogFile() const { return {}; }       // a TempoPAD button was taught: save it
+    // With tabs in their own windows, several pages are on screen at once: the TempoPAD's pads belong to
+    // the one used last (0 pads, 1 sampler, 2 sequencer, 3 decks).
+    virtual bool pageHasPads (int /*tab*/) const { return true; }
     static constexpr const char* dragId = "PadRomplerFiles";
 };
 

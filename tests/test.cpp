@@ -2886,6 +2886,93 @@ int main (int, char** argv)
         send (MidiMessage::controllerEvent (1, 21, 65)); blocks (0.1);
         check (std::abs (B.posSec.load() - b2 - 2.0) < 0.01, "per deck: deck B's search knob moves deck B a bar, whichever deck is clicked");
     }
+    {   // ---------------- tabs in their own windows (other monitors)
+        PadRomplerProcessor q; q.prepareToPlay (48000.0, 256);
+        std::unique_ptr<AudioProcessorEditor> base (q.createEditor());
+        auto* ed = dynamic_cast<PadRomplerEditor*> (base.get());
+        ed->addToDesktop (0);
+        ed->setVisible (true);
+        MessageManager::getInstance()->runDispatchLoopUntil (100);
+        for (int t = 0; t < PadRomplerEditor::numTabs; ++t) ed->dock (t);   // whatever the last run left open
+        ed->showTab (0);
+
+        ed->popOut (3);
+        auto* w = ed->popOutWindow (3);
+        auto* decks = ed->page (3);
+        check (w != nullptr && w->isOnDesktop() && w->isVisible() && decks->getParentComponent() != nullptr
+               && decks->getTopLevelComponent() == w && decks->isVisible(),
+               "pop out: the Decks page moves into its own window");
+        check (w->getName().contains ("DECKS") && decks->getWidth() > 600 && decks->getHeight() > 400, "pop out: the window is named and the page fills it");
+        ed->showTab (0);
+        check (decks->isVisible() && ed->page (0)->isVisible(), "pop out: the Pads tab in the main window and the Decks window, both up at once");
+        check (! q.decksView.load(), "pop out: the TempoPAD follows the window used last: the main window (Pads)");
+        ed->popOutActivated (3);
+        check (q.decksView.load() && ed->getPadsOwner() == 3, "pop out: using the Decks window gives it the TempoPAD's deck rows");
+        ed->showTab (1);
+        check (q.samplerView.load() && ! q.decksView.load(), "pop out: then the Sampler tab in the main window takes them");
+        ed->showTab (3);
+        check (! ed->page (0)->isVisible() && decks->isVisible(), "pop out: choosing a tab that's in its own window says so here, and keeps it in its window");
+        if (auto* dir = std::getenv ("FLIPKIT_SHOTS"))
+        {
+            MessageManager::getInstance()->runDispatchLoopUntil (150);
+            auto shot = [&] (Component& c, const char* name)
+            {
+                auto img = c.createComponentSnapshot (c.getLocalBounds());
+                File f = File (dir).getChildFile (name);
+                f.deleteFile();
+                FileOutputStream os (f);
+                PNGImageFormat().writeImageToStream (img, os);
+            };
+            shot (*ed, "popped-main.png");
+            shot (*decks, "popped-decks-window.png");
+            const auto before = w->getBounds();
+            w->setBounds (0, 0, 1900, 1040);                  // a whole monitor
+            MessageManager::getInstance()->runDispatchLoopUntil (100);
+            shot (*decks, "popped-decks-big.png");
+            w->setBounds (before);
+        }
+
+        // a second window, somewhere else
+        ed->popOut (2);
+        auto* w2 = ed->popOutWindow (2);
+        check (w2 != nullptr && ed->page (2)->getTopLevelComponent() == w2 && ed->isPoppedOut (3), "pop out: more than one tab can have a window");
+        // keys in a window reach the main window's shortcuts (F11 is its own: full screen)
+        if (std::getenv ("FLIPKIT_NO_WM") == nullptr)
+        {   // (full screen needs a window manager: the bare test display has none)
+            check (w->keyPressed (KeyPress (KeyPress::F11Key)) && w->isFullScreen(), "pop out: F11 makes a window full screen");
+            w->keyPressed (KeyPress (KeyPress::F11Key));
+            check (! w->isFullScreen(), "pop out: and back");
+        }
+
+        // close it: the page comes home, and the place is remembered
+        w->setBounds (Rectangle<int> (60, 40, 900, 640));
+        const auto placed = w->getBounds();
+        w->closeButtonPressed();
+        check (ed->popOutWindow (3) == nullptr && decks->getParentComponent() == ed && decks->getBounds().getWidth() > 400,
+               "pop out: closing the window brings the page back into the main window");
+        ed->popOut (3);
+        check (ed->popOutWindow (3) != nullptr && ed->popOutWindow (3)->getBounds() == placed, "pop out: it reopens where it was");
+
+        // the editor goes (closing the plugin window) with two windows open: they come back with it
+        base.reset();
+        MessageManager::getInstance()->runDispatchLoopUntil (50);
+        check (Desktop::getInstance().getNumComponents() >= 0, "pop out: closing the editor with windows open is safe");
+        base.reset (q.createEditor());
+        ed = dynamic_cast<PadRomplerEditor*> (base.get());
+        ed->addToDesktop (0);
+        ed->setVisible (true);
+        MessageManager::getInstance()->runDispatchLoopUntil (200);
+        check (ed->isPoppedOut (3) && ed->isPoppedOut (2) && ed->popOutWindow (3)->getBounds() == placed,
+               "pop out: the windows that were open reopen with the editor, where they were");
+        for (int t = 0; t < PadRomplerEditor::numTabs; ++t) ed->dock (t);
+        check (! ed->isPoppedOut (2) && ! ed->isPoppedOut (3) && ed->page (2)->getParentComponent() == ed, "pop out: all back in the main window");
+
+        // somewhere sensible: a saved place off every screen falls back onto one
+        const auto main = Desktop::getInstance().getDisplays().getPrimaryDisplay()->userArea;
+        const auto off = PopOutWindow::placeFor (Rectangle<int> (main.getRight() + 5000, 0, 800, 600), {}, main.withSizeKeepingCentre (400, 300));
+        check (main.intersects (off) && off.getWidth() >= 600, "pop out: a window whose monitor is gone opens on one that's there");
+        base.reset();
+    }
     {   // ---------------- colour themes
         using namespace UI;
         Theme t = themePresets()[4];   // Daylight

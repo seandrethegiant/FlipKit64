@@ -589,8 +589,19 @@ PadRomplerEditor::PadRomplerEditor (PadRomplerProcessor& p)
         styleButton (tabButtons[i]);
         tabButtons[i].setClickingTogglesState (false);
         tabButtons[i].onClick = [this, i] { showTab (i); };
+        tabButtons[i].setTooltip ("Right-click to open " + tabName (i) + " in its own window (for another monitor)");
+        tabMice.push_back (std::make_unique<TabMouse> (*this, i));
+        tabButtons[i].addMouseListener (tabMice.back().get(), false);
         addAndMakeVisible (tabButtons[i]);
     }
+    popButton.setTooltip ("Open this tab in its own window, e.g. on another monitor (press again, or close that window, to bring it back). "
+                          "F11 in that window: full screen");
+    popButton.onClick = [this] { if (isPoppedOut (currentTab)) dock (currentTab); else popOut (currentTab); };
+    addAndMakeVisible (popButton);
+    addChildComponent (poppedNote);
+    poppedNote.showButton.onClick = [this] { if (auto* w = popOutWindow (currentTab)) { w->setMinimised (false); w->toFront (true); } };
+    poppedNote.backButton.onClick = [this] { dock (currentTab); };
+    Desktop::getInstance().addGlobalMouseListener (&clickWatcher);
 
     // ---- top bar
     for (auto* b : { &saveKitButton, &loadKitButton, &themeButton }) { styleButton (*b); addAndMakeVisible (b); }
@@ -680,6 +691,8 @@ PadRomplerEditor::PadRomplerEditor (PadRomplerProcessor& p)
 
     setSize (1280, 780);
     startTimerHz (30);
+    // the windows that were open last time, where they were (once the main window is on screen)
+    MessageManager::callAsync ([safe = Component::SafePointer<PadRomplerEditor> (this)] { if (safe != nullptr) safe->restorePopOuts(); });
 }
 
 void PadRomplerEditor::applyLookAndFeelColours()
@@ -777,6 +790,16 @@ void PadRomplerEditor::openCustomTheme()
 
 PadRomplerEditor::~PadRomplerEditor()
 {
+    Desktop::getInstance().removeGlobalMouseListener (&clickWatcher);
+    savePopOuts();                       // remembered: they reopen with the editor
+    for (int t = 0; t < numTabs; ++t)
+        if (auto w = std::move (popOuts[t]))
+        {   // the pages belong to the editor: take them out of their windows before anything goes
+            if (settings != nullptr)
+                settings->setValue ("popout" + String (t), w->getBounds().toString() + (w->isFullScreen() ? " fs" : ""));
+            w->clearContentComponent();
+        }
+    if (settings != nullptr) settings->saveIfNeeded();
    #if FLIPKIT_STEMS
     StemJob::cancelAndWait();            // never leave the separation thread running after the editor (or plugin) goes
    #endif
@@ -792,13 +815,169 @@ PadRomplerEditor::~PadRomplerEditor()
 void PadRomplerEditor::showTab (int tab)
 {
     currentTab = tab;
-    padsPage.setVisible (tab == 0);
-    samplerPage.setVisible (tab == 1);
-    sequencerPage.setVisible (tab == 2);
-    decksPage.setVisible (tab == 3);
-    proc.samplerView = tab == 1;
+    for (int i = 0; i < numTabs; ++i)
+        if (! isPoppedOut (i)) page (i)->setVisible (i == tab);      // a page in its own window stays up
+    poppedNote.setVisible (isPoppedOut (tab));
+    if (auto* w = popOutWindow (tab))
+    {   // that tab is in its own window: say so here, and bring the window up
+        poppedNote.setTabName (tabName (tab));
+        poppedNote.toFront (false);
+        w->setMinimised (false);
+        w->toFront (false);
+    }
     for (int i = 0; i < numTabs; ++i) tabButtons[i].setToggleState (i == tab, dontSendNotification);
+    popButton.repaint();
     if (tab == 2) sequencerPage.padsChanged();
+    setPadsOwner (tab);
+}
+
+Component* PadRomplerEditor::page (int tab)
+{
+    switch (tab)
+    {
+        case 1:  return &samplerPage;
+        case 2:  return &sequencerPage;
+        case 3:  return &decksPage;
+        default: return &padsPage;
+    }
+}
+
+String PadRomplerEditor::tabName (int tab)
+{
+    static const char* names[] = { "PADS", "SAMPLER", "SEQUENCER", "DECKS" };
+    return isPositiveAndBelow (tab, numTabs) ? names[tab] : "";
+}
+
+void PadRomplerEditor::setPadsOwner (int tab)
+{
+    if (! isPositiveAndBelow (tab, numTabs)) return;
+    padsOwner = tab;
+    applyPadsOwner();
+}
+
+void PadRomplerEditor::applyPadsOwner()
+{
+    // the TempoPAD's pads: the sampler's slices, the decks' controls, or (pads / sequencer) the pads themselves
+    proc.samplerView = padsOwner == 1 && samplerPage.isVisible();
+    proc.decksView = padsOwner == 3 && decksPage.isVisible();
+}
+
+void PadRomplerEditor::popOut (int tab)
+{
+    if (! isPositiveAndBelow (tab, numTabs)) return;
+    if (auto* w = popOutWindow (tab)) { w->setMinimised (false); w->toFront (true); return; }
+    auto* pg = page (tab);
+    // where it was last time (if that monitor is still there), else a monitor nothing's on yet
+    const auto saved = settings != nullptr ? settings->getValue ("popout" + String (tab)) : String();
+    const auto wanted = Rectangle<int>::fromString (saved.upToFirstOccurrenceOf (" fs", false, false));
+    Array<Rectangle<int>> taken;
+    for (auto& o : popOuts) if (o != nullptr) taken.add (o->getScreenBounds());
+    auto* top = getTopLevelComponent();
+    const auto mainBounds = top != nullptr && top->isOnDesktop() ? top->getScreenBounds() : getScreenBounds();
+    auto w = std::make_unique<PopOutWindow> (*this, tab, tabName (tab), bg);
+    removeChildComponent (pg);
+    pg->setVisible (true);
+    w->setContentNonOwned (pg, false);
+    w->setBounds (PopOutWindow::placeFor (wanted, taken, mainBounds));
+    w->setVisible (true);
+    if (saved.endsWith (" fs")) w->setFullScreen (true);
+    popOuts[tab] = std::move (w);
+    showTab (currentTab);
+    setPadsOwner (tab);
+    savePopOuts();
+}
+
+void PadRomplerEditor::dock (int tab)
+{
+    auto w = isPositiveAndBelow (tab, numTabs) ? std::move (popOuts[tab]) : nullptr;
+    if (w == nullptr) return;
+    if (settings != nullptr)
+        settings->setValue ("popout" + String (tab), w->getBounds().toString() + (w->isFullScreen() ? " fs" : ""));
+    w->clearContentComponent();
+    w.reset();
+    auto* pg = page (tab);
+    addChildComponent (pg);
+    pg->setBounds (contentArea);
+    showTab (currentTab == tab ? tab : currentTab);
+    savePopOuts();
+}
+
+void PadRomplerEditor::savePopOuts()
+{
+    if (settings == nullptr) return;
+    StringArray open;
+    for (int t = 0; t < numTabs; ++t)
+        if (auto* w = popOutWindow (t))
+        {
+            open.add (String (t));
+            settings->setValue ("popout" + String (t), w->getBounds().toString() + (w->isFullScreen() ? " fs" : ""));
+        }
+    settings->setValue ("popouts", open.joinIntoString (","));
+}
+
+void PadRomplerEditor::restorePopOuts()
+{
+    if (settings == nullptr) return;
+    const int was = currentTab;
+    for (auto& t : StringArray::fromTokens (settings->getValue ("popouts"), ",", ""))
+        if (t.isNotEmpty()) popOut (t.getIntValue());
+    showTab (was);
+}
+
+void PadRomplerEditor::showTabMenu (int tab)
+{
+    PopupMenu m;
+    m.addSectionHeader (tabName (tab));
+    if (isPoppedOut (tab))
+    {
+        m.addItem (2, "Show its window");
+        m.addItem (3, "Full screen  (F11 in its window)", true, popOutWindow (tab)->isFullScreen());
+        m.addItem (1, "Bring it back into this window");
+    }
+    else m.addItem (1, "Open in its own window (for another monitor)");
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&tabButtons[tab]),
+                     [safe = Component::SafePointer<PadRomplerEditor> (this), tab] (int r)
+    {
+        if (safe == nullptr || r == 0) return;
+        if (r == 1) { if (safe->isPoppedOut (tab)) safe->dock (tab); else safe->popOut (tab); }
+        else if (auto* w = safe->popOutWindow (tab))
+        {
+            if (r == 3) w->setFullScreen (! w->isFullScreen());
+            w->setMinimised (false);
+            w->toFront (true);
+        }
+    });
+}
+
+void PadRomplerEditor::PopButton::paintButton (Graphics& g, bool over, bool down)
+{
+    // a window with an arrow out of it (filled in when the current tab is out)
+    auto* ed = findParentComponentOfClass<PadRomplerEditor>();
+    const bool out = ed != nullptr && ed->isPoppedOut (ed->currentTab);
+    auto r = getLocalBounds().toFloat().reduced (2.0f);
+    g.setColour (findColour (TextButton::buttonColourId).brighter (down ? 0.2f : over ? 0.1f : 0.0f));
+    g.fillRoundedRectangle (r, 4.0f);
+    auto icon = r.withSizeKeepingCentre (14.0f, 12.0f);
+    g.setColour (findColour (TextButton::textColourOffId).withAlpha (over ? 1.0f : 0.8f));
+    if (out) g.fillRect (icon.withTrimmedTop (3.0f).withTrimmedRight (4.0f));
+    g.drawRect (icon.withTrimmedTop (3.0f).withTrimmedRight (4.0f), 1.4f);
+    Path arrow;
+    arrow.startNewSubPath (icon.getX() + 6.0f, icon.getBottom() - 6.0f);
+    arrow.lineTo (icon.getRight(), icon.getY());
+    arrow.startNewSubPath (icon.getRight() - 5.0f, icon.getY());
+    arrow.lineTo (icon.getRight(), icon.getY());
+    arrow.lineTo (icon.getRight(), icon.getY() + 5.0f);
+    g.strokePath (arrow, PathStrokeType (1.4f));
+}
+
+void PadRomplerEditor::ClickWatcher::mouseDown (const MouseEvent& e)
+{
+    // a click in a tab's own window: the TempoPAD follows it; in the main window: the tab shown there
+    auto* c = e.eventComponent;
+    if (c == nullptr) return;
+    for (int t = 0; t < numTabs; ++t)
+        if (auto* w = ed.popOutWindow (t); w != nullptr && (w == c || w->isParentOf (c))) { ed.setPadsOwner (t); return; }
+    if (&ed == c || ed.isParentOf (c)) ed.setPadsOwner (ed.currentTab);
 }
 
 void PadRomplerEditor::loadPlaces()
@@ -1579,7 +1758,8 @@ void PadRomplerEditor::resized()
     auto area = getLocalBounds();
     auto top = area.removeFromTop (52).reduced (16, 12);
     top.removeFromLeft (205);
-    for (auto& t : tabButtons) { t.setBounds (top.removeFromLeft (100)); top.removeFromLeft (6); }
+    for (auto& t : tabButtons) { t.setBounds (top.removeFromLeft (98)); top.removeFromLeft (4); }
+    popButton.setBounds (top.removeFromLeft (28));
     masterSlider.setBounds (top.removeFromRight (124));
     masterLabel.setBounds (top.removeFromRight (50));
     top.removeFromRight (12);
@@ -1597,10 +1777,9 @@ void PadRomplerEditor::resized()
     browserArea = area.removeFromLeft (270);
     area.removeFromLeft (12);
     contentArea = area;
-    padsPage.setBounds (contentArea);
-    samplerPage.setBounds (contentArea);
-    sequencerPage.setBounds (contentArea);
-    decksPage.setBounds (contentArea);
+    for (int t = 0; t < numTabs; ++t)
+        if (! isPoppedOut (t)) page (t)->setBounds (contentArea);   // a page in its own window fills that window
+    poppedNote.setBounds (contentArea);
 
     auto br = browserArea.reduced (10);
     br.removeFromTop (22);

@@ -1097,7 +1097,7 @@ void SequencerPage::tick()
         teachWindow->exitModalState (1);
         teachWindow.reset();
     }
-    proc.keysInput = (isShowing() && ! songView && selectedTrack > 0 && padsPlayToggle.getToggleState()) ? selectedTrack - 1 : -1;
+    proc.keysInput = (isShowing() && ctx.pageHasPads (2) && ! songView && selectedTrack > 0 && padsPlayToggle.getToggleState()) ? selectedTrack - 1 : -1;
     songModeButton.setToggleState (proc.songMode.load(), dontSendNotification);
     if (songView) songPanel.tick();
     proc.drainKeyRecordings();

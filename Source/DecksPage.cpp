@@ -714,9 +714,10 @@ void DeckView::resized()
     title.setBounds (top);
     info.setBounds (r.removeFromTop (18));
     r.removeFromTop (4);
-    overview.setBounds (r.removeFromTop (40));
+    const int extra = jmax (0, getHeight() - 470);        // a taller deck: bigger waveforms (mostly the close-up)
+    overview.setBounds (r.removeFromTop (40 + extra / 4));
     r.removeFromTop (4);
-    zoom.setBounds (r.removeFromTop (72));
+    zoom.setBounds (r.removeFromTop (72 + extra - extra / 4));
     r.removeFromTop (6);
     {
         auto g = r.removeFromTop (24);
@@ -1146,7 +1147,7 @@ void DecksPage::findSections (int d)
 
 void DecksPage::visibilityChanged()
 {
-    proc.decksView = isVisible();
+    // (the TempoPAD's deck rows: the editor decides, by which window was used last)
     if (isVisible()) { proc.decks.focus = focus; startTimerHz (30); }
     else { proc.decks.focus = -1; stopTimer(); for (auto& d : proc.decks.deck) d.hand = false; }
 }
@@ -1440,7 +1441,8 @@ void DecksPage::paint (Graphics& g)
 void DecksPage::resized()
 {
     auto r = getLocalBounds();
-    auto top = r.removeFromTop (jmin (480, (int) (r.getHeight() * 0.67)));
+    // on a big window (a monitor of its own) the decks grow, and their waveforms with them
+    auto top = r.removeFromTop (r.getHeight() > 860 ? (int) (r.getHeight() * 0.62) : jmin (480, (int) (r.getHeight() * 0.67)));
     r.removeFromTop (10);
     finderArea = r;
     const int mixW = 150;
