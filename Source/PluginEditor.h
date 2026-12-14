@@ -139,6 +139,8 @@ public:
     void learnScratchControl (int which) override;
     void scratchControlsChanged() override;
     std::unique_ptr<juce::AlertWindow> scratchLearnWindow;
+    static juce::String turnMessage (int counted);       // the "turn it once" window's text
+    int turnShown = 0;
     int scratchLearnSeen = 0;
     void scratchLearnTick();
     juce::File midiLogFile() const override { return logFile; }

@@ -2797,6 +2797,56 @@ int main (int, char** argv)
                    "sections: remembered with the track");
         }
     }
+    {   // ---------------- jog wheels: touch sensor, one turn = one turn, how soon it lets go
+        PadRomplerProcessor q; q.prepareToPlay (48000.0, 64);
+        AudioBuffer<float> b (2, 64); MidiBuffer m;
+        auto blocks = [&] (double secs) { for (int i = 0; i < (int) (secs * 48000 / 64); ++i) { m.clear(); q.processBlock (b, m); } };
+        auto send = [&] (const MidiMessage& msg) { m.clear(); m.addEvent (msg, 0); q.processBlock (b, m); };
+        auto& A = q.decks.deck[0];
+        A.setTrack (makeTone (60.0, 220.0f)); A.bpm = 0.0;
+        q.decks.focus = 0;
+        q.scratchPlatterMsg = Scratch::code (Scratch::platterRelative64, 1, 50);
+        A.playing = true; blocks (0.5);
+
+        // counting one turn: the controller sends 160 steps a turn (like a jog that turns the record 1.25 times otherwise)
+        q.scratchTurnCount = 0; q.scratchLearn = PadRomplerProcessor::learnTurn;
+        const double before = A.posSec.load();
+        for (int i = 0; i < 80; ++i) send (MidiMessage::controllerEvent (1, 50, 66));
+        check (q.scratchTurnCount.load() == 160 && std::abs (A.posSec.load() - before - 80 * 64 / 48000.0) < 0.01,
+               "jog: counting a turn counts its steps (160), without scratching");
+        q.scratchTicksPerTurn = q.scratchTurnCount.load(); q.scratchLearn = PadRomplerProcessor::learnNone;
+
+        // the touch sensor: hold the record exactly while touched
+        q.scratchLearn = PadRomplerProcessor::learnTouch;
+        send (MidiMessage::controllerEvent (1, 50, 65));          // the jog turning while you touch it: not the touch sensor
+        send (MidiMessage::noteOn (1, 54, (uint8) 127));
+        check (q.scratchTouchMsg.load() == Scratch::code (Scratch::cutNote, 1, 54) && q.scratchLearn.load() == PadRomplerProcessor::learnNone,
+               "jog: learn the touch sensor (a note), not the turning");
+        send (MidiMessage::noteOff (1, 54)); blocks (0.3);
+
+        send (MidiMessage::noteOn (1, 54, (uint8) 127)); blocks (0.3);  // finger on: the record stops
+        const double held0 = A.posSec.load();
+        for (int i = 0; i < 80; ++i) { send (MidiMessage::controllerEvent (1, 50, 66)); }   // one full turn forwards
+        blocks (0.3);
+        const double turned = A.posSec.load() - held0;
+        check (std::abs (turned - Scratch::secondsPerTurn) < 0.05, "jog: one turn of the jog = one turn of the record (" + String (turned, 3) + " s)");
+        const double still0 = A.posSec.load();
+        blocks (1.5);                                                // finger resting, not moving
+        check (std::abs (A.posSec.load() - still0) < 0.002, "jog: a finger resting on the touch sensor keeps holding the record");
+        send (MidiMessage::noteOff (1, 54)); blocks (0.06);          // finger off: going again at once
+        const double rel0 = A.posSec.load(); blocks (0.1);
+        check (A.posSec.load() - rel0 > 0.07, "jog: letting go of the touch sensor starts the record within ~60 ms");
+
+        // no touch sensor: let go once it stops moving, after the chosen time
+        q.scratchTouchMsg = 0; q.scratchLetGoMs = 100.0f;
+        for (int i = 0; i < 10; ++i) send (MidiMessage::controllerEvent (1, 50, 63));
+        blocks (0.05);
+        const double s0 = A.posSec.load(); blocks (0.05);
+        const bool heldStill = std::abs (A.posSec.load() - s0) < 0.01;
+        blocks (0.15);
+        const double s1 = A.posSec.load(); blocks (0.1);
+        check (heldStill && A.posSec.load() - s1 > 0.07, "jog: without a touch sensor it lets go after the chosen 100 ms");
+    }
     {   // ---------------- colour themes
         using namespace UI;
         Theme t = themePresets()[4];   // Daylight

@@ -637,6 +637,9 @@ PadRomplerEditor::PadRomplerEditor (PadRomplerProcessor& p)
     proc.scratchCutMsg = settings->getIntValue ("scratchCut", 0);
     proc.searchKnobMsg = settings->getIntValue ("searchKnob", 0);
     proc.sectionKnobMsg = settings->getIntValue ("sectionKnob", 0);
+    proc.scratchTouchMsg = settings->getIntValue ("scratchTouch", 0);
+    proc.scratchTicksPerTurn = jlimit (8, 4096, settings->getIntValue ("scratchTicksPerTurn", 128));
+    proc.scratchLetGoMs = (float) jlimit (40.0, 1000.0, settings->getDoubleValue ("scratchLetGoMs", Scratch::midiLetGoMs));
     proc.scratchSensitivity = (float) jlimit (0.25, 8.0, settings->getDoubleValue ("scratchSensitivity", 1.0));
     smartSort = settings->getBoolValue ("smartSort", true);
     proc.easyLayout = jlimit (0, 2, settings->getIntValue ("easyLayout", 0));
@@ -1240,6 +1243,9 @@ void PadRomplerEditor::scratchControlsChanged()
         settings->setValue ("scratchCut", proc.scratchCutMsg.load());
         settings->setValue ("searchKnob", proc.searchKnobMsg.load());
         settings->setValue ("sectionKnob", proc.sectionKnobMsg.load());
+        settings->setValue ("scratchTouch", proc.scratchTouchMsg.load());
+        settings->setValue ("scratchTicksPerTurn", proc.scratchTicksPerTurn.load());
+        settings->setValue ("scratchLetGoMs", (double) proc.scratchLetGoMs.load());
         settings->setValue ("scratchSensitivity", (double) proc.scratchSensitivity.load());
         settings->saveIfNeeded();
     }
@@ -1269,20 +1275,57 @@ void PadRomplerEditor::learnScratchControl (int which)
     else if (which == PadRomplerProcessor::learnSectionAbs)
         msg = "Turn the knob that should jump between the song's sections (intro, verse, chorus...).\n\n"
               "On the Decks tab it moves the deck you last clicked a section per few steps, landing in time.";
+    else if (which == PadRomplerProcessor::learnTouch)
+        msg = "Touch the top of the jog wheel (without turning it), then let go.\n\n"
+              "From then on the record is held exactly while you touch the jog, however still your finger is, "
+              "and spins again the moment you let go.";
+    else if (which == PadRomplerProcessor::learnTurn)
+        msg = turnMessage (0);
     else return;
     scratchLearnSeen = proc.scratchLearned.load();
+    proc.scratchTurnCount = 0;
+    turnShown = 0;
     proc.scratchLearn = which;
     scratchLearnWindow = std::make_unique<AlertWindow> ("Controller", msg, MessageBoxIconType::NoIcon, this);
-    scratchLearnWindow->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
-    scratchLearnWindow->enterModalState (true, ModalCallbackFunction::create ([this] (int)
+    if (which == PadRomplerProcessor::learnTurn)
     {
+        scratchLearnWindow->addButton ("Done", 1, KeyPress (KeyPress::returnKey));
+        scratchLearnWindow->addButton ("Start again", 2);
+    }
+    scratchLearnWindow->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+    scratchLearnWindow->enterModalState (true, ModalCallbackFunction::create ([this, which] (int result)
+    {
+        if (which == PadRomplerProcessor::learnTurn && result == 2)
+        {   // count again from zero
+            scratchLearnWindow.reset();
+            learnScratchControl (which);
+            return;
+        }
+        if (which == PadRomplerProcessor::learnTurn && result == 1)
+        {
+            const int n = proc.scratchTurnCount.load();
+            if (n >= 8) proc.scratchTicksPerTurn = n;
+        }
         proc.scratchLearn = PadRomplerProcessor::learnNone;
         scratchControlsChanged();
     }), false);
 }
 
+String PadRomplerEditor::turnMessage (int counted)
+{
+    return "Turn the jog wheel exactly one full turn (use a mark on it), then press Done.\n\n"
+           "FlipKit64 counts its steps, so that one turn of your jog turns the record once.\n\n"
+           "Counted so far: " + String (counted) + " steps" + (counted > 0 && counted < 8 ? "  (keep going)" : "");
+}
+
 void PadRomplerEditor::scratchLearnTick()
 {
+    if (scratchLearnWindow != nullptr && proc.scratchLearn.load() == PadRomplerProcessor::learnTurn)
+    {   // counting a turn: show the count as it goes
+        const int n = proc.scratchTurnCount.load();
+        if (n != turnShown) { turnShown = n; scratchLearnWindow->setMessage (turnMessage (n)); }
+        return;
+    }
     if (scratchLearnWindow == nullptr || proc.scratchLearned.load() == scratchLearnSeen) return;
     scratchLearnSeen = proc.scratchLearned.load();
     scratchLearnWindow->exitModalState (1);             // taught: close (the callback saves it)

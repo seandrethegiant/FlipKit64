@@ -1104,6 +1104,25 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
         }
         else if (learn == learnSectionAbs && cc)
             sectionKnobMsg = Scratch::code (Scratch::platterCC, ch, number);
+        else if (learn == learnTurn)
+        {   // counting one full turn of the jog wheel: its steps, either way (the editor's Done keeps the count)
+            const int pm = scratchPlatterMsg.load();
+            const int type = pm >> 16, pch = (pm >> 8) & 0xFF, pnum = pm & 0x7F;
+            if (pm != 0 && cc && (pch == 0 || pch == ch) && number == pnum
+                && (type == Scratch::platterRelative || type == Scratch::platterRelative64))
+            {
+                const int v = msg.getControllerValue();
+                scratchTurnCount.fetch_add (std::abs (type == Scratch::platterRelative64 ? v - 64 : (v < 64 ? v : v - 128)));
+                return true;
+            }
+            return false;
+        }
+        else if (learn == learnTouch && (noteOn || (cc && msg.getControllerValue() > 0)))
+        {   // the touch sensor: ignore the jog's own turning while learning it
+            const int pm = scratchPlatterMsg.load();
+            if (cc && pm != 0 && number == (pm & 0x7F) && (((pm >> 8) & 0xFF) == 0 || ((pm >> 8) & 0xFF) == ch)) return true;
+            scratchTouchMsg = Scratch::code (cc ? Scratch::cutCC : Scratch::cutNote, ch, number);
+        }
         else if (learn == learnCut && (cc || noteOn))
             scratchCutMsg = Scratch::code (cc ? Scratch::cutCC : Scratch::cutNote, ch, number);
         else if (learn == learnPlatter && (cc || bend))
@@ -1163,6 +1182,18 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
         }
     }
 
+    if (const int tm = scratchTouchMsg.load(); tm != 0)
+    {
+        const int type = tm >> 16, tch = (tm >> 8) & 0xFF, tnum = tm & 0x7F;
+        if ((tch == 0 || tch == ch) && number == tnum
+            && ((type == Scratch::cutNote && (noteOn || noteOff)) || (type == Scratch::cutCC && cc)))
+        {
+            scratchTouchHeld = type == Scratch::cutNote ? noteOn : msg.getControllerValue() > 0;
+            if (! scratchTouchHeld) scratchMidiHandUntil = 0;     // finger off: let go now
+            return true;
+        }
+    }
+
     if (const int pm = scratchPlatterMsg.load(); pm != 0)
     {
         const int type = pm >> 16, pch = (pm >> 8) & 0xFF, pnum = pm & 0x7F;
@@ -1177,7 +1208,7 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
             {
                 const int v = msg.getControllerValue();
                 const int ticks = type == Scratch::platterRelative64 ? v - 64 : (v < 64 ? v : v - 128);
-                move = ticks * Scratch::tickSeconds * sens;
+                move = ticks * Scratch::secondsPerTurn / jmax (8, scratchTicksPerTurn.load()) * sens;   // one turn of the jog = one of the record
             }
             else
             {
@@ -1200,7 +1231,8 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
             else
             {
                 scratchMidiMove += move;
-                scratchMidiHandUntil = sampleClock + pos + (int64) (Scratch::midiLetGoMs * 0.001 * hostRate);
+                // held while it moves (and, with a touch sensor, for as long as it is touched)
+                scratchMidiHandUntil = sampleClock + pos + (int64) (scratchLetGoMs.load() * 0.001 * hostRate);
             }
             return true;
         }
@@ -1221,7 +1253,7 @@ bool PadRomplerProcessor::scratchMidi (const MidiMessage& msg, int pos)
 // Once per block, before rendering: who holds the deck's record, where it's being moved to, and the Cut.
 void PadRomplerProcessor::scratchBlock (int numSamples)
 {
-    const bool midiHand = scratchMidiHandUntil > sampleClock - numSamples;
+    const bool midiHand = scratchTouchHeld || scratchMidiHandUntil > sampleClock - numSamples;
     const bool toDeck = decks.focus.load() >= 0;          // the Decks tab has a deck in focus: the learned platter is its
     deckMidiMove = toDeck ? scratchMidiMove : 0.0;
     deckMidiHand = toDeck && midiHand;
