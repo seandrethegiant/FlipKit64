@@ -106,7 +106,7 @@ public:
                      tapButton { "TAP" }, doubleButton { "x2" }, halfButton { "/2" }, keyDown { "-" }, keyUp { "+" },
                      loadButton { "Load..." },
                      beatOneButton { "Beat 1" }, slideEarlier { "<" }, slideLater { ">" }, squeeze { "-" }, widen { "+" },
-                     lockButton { "Lock" }, jumpBack { "<<" }, jumpForward { ">>" }, jumpSizeButton { "4" },
+                     lockButton { "Lock" }, autoButton { "Auto" }, jumpBack { "<<" }, jumpForward { ">>" }, jumpSizeButton { "4" },
                      splitButton { "Split stems" };
     juce::TextButton stemButtons[Decks::numStems];     // in the stem splitter's order
     // hot cues: click to set / jump, right-click to clear
@@ -130,6 +130,7 @@ public:
     bool setBeatOne (bool snap);
     bool slideGrid (double seconds);
     bool stretchGrid (double bpmChange);
+    void redetectGrid();                                // throw the grid away and work it out from the audio again
     void beatJump (int beats);
     void setCue();                                     // stopped: the cue goes here (on the beat with Quantize)
     double snapped (double seconds) const;             // on the nearest beat with Quantize
@@ -187,6 +188,8 @@ public:
     bool findingSections() const { return analyser.getNumJobs() > 0; }
     void focusDeck (int deck);                          // the learned platter / Cut drive this deck
     void saveGrid (int deck);                           // remember deck's grid with its track
+    void tempoSetByHand (int deck) { tempoMul[deck] = 1.0; }   // the deck's tempo is now the track's own (TAP, x2, /2, Auto)
+    void redetectGrid (int deck);
     int focusedDeck() const { return focus; }
     TrackLibrary& getLibrary() { return library; }
     void setLibraryFolder (const juce::File& f);
@@ -197,12 +200,18 @@ public:
 
     // ---- Mashups: the library's best pairs (tempo and key), and "Try it" to put one on the decks.
     struct Pair { TrackLibrary::Entry a, b; Decks::MashupFit fit; };
-    static std::vector<Pair> findPairs (const std::vector<TrackLibrary::Entry>& tracks, const juce::String& search, int maxPairs = 300);
+    // The best pairs (a background thread can call it: `stop` returning true abandons it, giving nothing).
+    // Only tracks that could fit are compared (sorted by tempo, keys checked first), and only the best
+    // maxPairs are kept, so a library of tens of thousands of songs takes a moment, not minutes.
+    static std::vector<Pair> findPairs (const std::vector<TrackLibrary::Entry>& tracks, const juce::String& search, int maxPairs = 300,
+                                        const std::function<bool()>& stop = {});
+    bool findingPairs() const { return pairJobs.getNumJobs() > 0; }
     void setMashupMode (bool on);
     bool inMashupMode() const { return mashupMode; }
     const std::vector<Pair>& shownPairs() const { return pairs; }
     void tryPair (int row);                             // A on deck A, B on deck B, synced at A's tempo, B's key moved, B's vocals off
     std::unique_ptr<DeckView> deckViews[Decks::numDecks];
+    double tempoMul[Decks::numDecks] { 1.0, 1.0 };      // "Try it" counts a track at double / half time: saved grids undo it
 
 private:
     void timerCallback() override;
@@ -257,7 +266,12 @@ private:
     std::vector<Pair> pairs;
     bool mashupMode = false;
     juce::String mashupStatus;                          // what the status line says in the Mashups view
-    void refreshPairs();
+    void refreshPairs (int delayMs = 0);                // ask for the pairs again (after a pause in typing / scanning)
+    void startPairs();                                  // the timer: off to the background
+    juce::ThreadPool pairJobs { juce::ThreadPoolOptions{}.withThreadName ("FlipKit64 mashups").withNumberOfThreads (1) };
+    std::atomic<int> pairGeneration { 0 };              // a newer request makes an older search stop
+    juce::uint32 pairsDueAt = 0;                        // 0 = nothing asked for
+    int pairTracks = 0;                                 // how many tracks the shown pairs came from
     struct PendingTry { juce::File file; double tempoMul = 1.0; int keyShift = 0; bool muteVocals = false; };
     PendingTry pendingTry[Decks::numDecks];             // applied once "Try it"'s track is on the deck
     std::array<double, 8> savedCues[Decks::numDecks];  // last hot cues remembered with each deck's track

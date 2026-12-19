@@ -324,7 +324,7 @@ DeckView::DeckView (DecksPage& p, EditorContext& c, int i)
 
     for (auto* b : { &cueButton, &playButton, &syncButton, &keylockButton, &tapButton, &doubleButton, &halfButton,
                      &keyDown, &keyUp, &loadButton, &beatOneButton, &slideEarlier, &slideLater, &squeeze, &widen,
-                     &lockButton, &jumpBack, &jumpForward, &jumpSizeButton })
+                     &lockButton, &autoButton, &jumpBack, &jumpForward, &jumpSizeButton })
     {
         styleButton (*b);
         addAndMakeVisible (b);
@@ -336,6 +336,9 @@ DeckView::DeckView (DecksPage& p, EditorContext& c, int i)
     squeeze.setTooltip ("Grid lines closer together: tempo -0.01 BPM (Shift: -0.1). For a grid that drifts later in the song");
     widen.setTooltip ("Grid lines further apart: tempo +0.01 BPM (Shift: +0.1)");
     lockButton.setTooltip ("Lock the grid once it's right, so it can't be changed by accident (remembered with the track)");
+    autoButton.setTooltip ("Throw this track's grid away and work out its tempo and beats from the audio again "
+                           "(for a grid that was tapped or nudged wrong)");
+    autoButton.onClick = [this] { redetectGrid(); };
     jumpBack.setTooltip ("Jump back by this many beats, staying on the beat");
     jumpForward.setTooltip ("Jump forward by this many beats, staying on the beat");
     jumpSizeButton.setTooltip ("How many beats a jump is: 1, 2, 4, 8, 16 or 32");
@@ -382,12 +385,12 @@ DeckView::DeckView (DecksPage& p, EditorContext& c, int i)
     doubleButton.onClick = [this]
     {
         if (deck.gridLocked.load()) { say ("The grid is locked"); return; }
-        if (deck.bpm.load() >= 20.0) { deck.bpm = jmin (300.0, deck.bpm.load() * 2.0); gridEdited(); }
+        if (deck.bpm.load() >= 20.0) { deck.bpm = jmin (300.0, deck.bpm.load() * 2.0); page.tempoSetByHand (index); gridEdited(); }
     };
     halfButton.onClick = [this]
     {
         if (deck.gridLocked.load()) { say ("The grid is locked"); return; }
-        if (deck.bpm.load() >= 40.0) { deck.bpm = deck.bpm.load() * 0.5; gridEdited(); }
+        if (deck.bpm.load() >= 40.0) { deck.bpm = deck.bpm.load() * 0.5; page.tempoSetByHand (index); gridEdited(); }
     };
     keyDown.onClick = [this] { deck.key = jmax (-6, deck.key.load() - 1); refreshButtons(); };
     keyUp.onClick = [this] { deck.key = jmin (6, deck.key.load() + 1); refreshButtons(); };
@@ -467,7 +470,7 @@ void DeckView::refreshButtons()
     pitch.setEnabled (! deck.sync.load());
     const bool locked = deck.gridLocked.load();
     lockButton.setToggleState (locked, dontSendNotification);
-    for (auto* b : { &beatOneButton, &slideEarlier, &slideLater, &squeeze, &widen, &tapButton, &doubleButton, &halfButton })
+    for (auto* b : { &beatOneButton, &slideEarlier, &slideLater, &squeeze, &widen, &tapButton, &doubleButton, &halfButton, &autoButton })
         b->setEnabled (! locked);
     const int shift = deck.key.load();
     const int k = deck.trackKey.load();
@@ -600,6 +603,15 @@ bool DeckView::stretchGrid (double change)
     return true;
 }
 
+void DeckView::redetectGrid()
+{
+    page.focusDeck (index);
+    if (deck.track() == nullptr) return;
+    if (deck.gridLocked.load()) { say ("The grid is locked"); return; }
+    say ("Working out the tempo again...");
+    page.redetectGrid (index);
+}
+
 void DeckView::beatJump (int beats)
 {
     page.focusDeck (index);
@@ -657,6 +669,7 @@ void DeckView::doTap (double at)
         {
             deck.bpm = std::round (b * 100.0) / 100.0;
             deck.beatOffset = taps.beatPhase();
+            page.tempoSetByHand (index);
             gridEdited();
         }
         say ("Tapped: " + String (deck.bpm.load(), 2) + " BPM  (" + String ((int) taps.taps.size()) + " taps)");
@@ -725,7 +738,8 @@ void DeckView::resized()
         beatOneButton.setBounds (g.removeFromLeft (54)); g.removeFromLeft (4);
         slideEarlier.setBounds (g.removeFromLeft (24)); slideLater.setBounds (g.removeFromLeft (24)); g.removeFromLeft (4);
         squeeze.setBounds (g.removeFromLeft (24)); widen.setBounds (g.removeFromLeft (24)); g.removeFromLeft (4);
-        lockButton.setBounds (g.removeFromLeft (46));
+        lockButton.setBounds (g.removeFromLeft (46)); g.removeFromLeft (4);
+        autoButton.setBounds (g.removeFromLeft (46));
         jumpForward.setBounds (g.removeFromRight (30));
         jumpSizeButton.setBounds (g.removeFromRight (30));
         jumpBack.setBounds (g.removeFromRight (30));
@@ -1073,7 +1087,7 @@ DecksPage::DecksPage (EditorContext& c) : ctx (c), proc (c.getProc())
     search.setColour (TextEditor::backgroundColourId, well());
     search.setColour (TextEditor::textColourId, text);
     search.setColour (TextEditor::outlineColourId, line);
-    search.onTextChange = [this] { refreshList(); if (mashupMode) refreshPairs(); };
+    search.onTextChange = [this] { refreshList(); if (mashupMode) refreshPairs (300); };   // once the typing pauses
     addAndMakeVisible (search);
     styleLabel (status, 11.0f);
     addAndMakeVisible (status);
@@ -1124,7 +1138,8 @@ DecksPage::~DecksPage()
 {
     proc.decks.focus = -1;
     proc.decksView = false;
-    closing = true;                                     // a section search stops at its next step
+    closing = true;                                     // a section search (or a pair search) stops at its next step
+    pairJobs.removeAllJobs (true, 20000);
     analyser.removeAllJobs (true, 20000);
     loader.removeAllJobs (true, 20000);
 }
@@ -1186,9 +1201,32 @@ void DecksPage::saveGrid (int d)
     auto t = dk.track();
     if (t == nullptr) return;
     Decks::Analysis a;
-    a.bpm = dk.bpm.load(); a.beatOffset = dk.beatOffset.load(); a.key = dk.trackKey.load();
+    a.bpm = dk.bpm.load() / tempoMul[d]; a.beatOffset = dk.beatOffset.load(); a.key = dk.trackKey.load();
     library.remember (t->file, a, t->audio.getNumSamples() / t->sampleRate, dk.gridLocked.load());
     library.flush();
+}
+
+void DecksPage::redetectGrid (int d)
+{
+    auto t = proc.decks.deck[d].track();
+    if (t == nullptr) return;
+    loader.addJob ([this, d, t, safe = Component::SafePointer<DecksPage> (this)]
+    {
+        const auto a = Decks::analyse (*t);
+        MessageManager::callAsync ([safe, d, t, a]
+        {
+            if (safe == nullptr) return;
+            auto& dk = safe->proc.decks.deck[d];
+            auto& v = *safe->deckViews[d];
+            if (dk.track() != t) return;                    // another track went on meanwhile
+            if (a.bpm < 20.0) { v.say ("Couldn't find a steady beat: play it and TAP along"); return; }
+            dk.bpm = a.bpm;
+            dk.beatOffset = a.beatOffset;
+            safe->tempoSetByHand (d);
+            v.gridEdited();
+            v.say ("Tempo worked out again: " + String (a.bpm, 2) + " BPM");
+        });
+    });
 }
 
 void DecksPage::splitStems (int d)
@@ -1290,9 +1328,10 @@ void DecksPage::loadTrack (int d, const File& file)
             dk.key = 0;
             dk.cue = 0.0;
             dk.setTrack (s);
+            safe->tempoMul[d] = 1.0;
             if (auto& pt = safe->pendingTry[d]; pt.file == file)    // "Try it": this deck's part of the mashup
             {
-                if (dk.bpm.load() >= 20.0) dk.bpm = dk.bpm.load() * pt.tempoMul;   // counted at double / half time (not saved)
+                if (dk.bpm.load() >= 20.0) { dk.bpm = dk.bpm.load() * pt.tempoMul; safe->tempoMul[d] = pt.tempoMul; }   // counted at double / half time (not saved)
                 dk.key = pt.keyShift;
                 dk.keylock = true;
                 dk.sync = dk.bpm.load() >= 20.0;
@@ -1445,7 +1484,12 @@ void DecksPage::timerCallback()
         library.rememberCues (t->file, now);
     }
     // finder
-    if (const int ch = library.changes.load(); ch != seenChanges) { seenChanges = ch; refreshList(); if (mashupMode) refreshPairs(); }
+    if (const int ch = library.changes.load(); ch != seenChanges)
+    {   // (while a folder is being analysed this changes all the time: the pairs follow a few seconds behind)
+        seenChanges = ch; refreshList();
+        if (mashupMode && pairsDueAt == 0) refreshPairs (library.busy() ? 4000 : 300);
+    }
+    if (pairsDueAt != 0 && Time::getMillisecondCounter() >= pairsDueAt && pairJobs.getNumJobs() == 0) startPairs();
     const int done = library.progressDone(), total = library.progressTotal();
     const String folderName = library.getFolder().isDirectory() ? library.getFolder().getFileName() : String ("no folder yet");
     status.setText (library.busy() && total > 0 && done < total ? "Working out tempo and key: " + String (done) + " of " + String (total)
@@ -1549,49 +1593,123 @@ void DecksPage::resized()
 
 // ------------------------------------------------------------------------------- mashups
 
-std::vector<DecksPage::Pair> DecksPage::findPairs (const std::vector<TrackLibrary::Entry>& tracks, const String& query, int maxPairs)
+std::vector<DecksPage::Pair> DecksPage::findPairs (const std::vector<TrackLibrary::Entry>& tracks, const String& query, int maxPairs,
+                                                   const std::function<bool()>& stop)
 {
-    std::vector<Pair> out;
-    std::vector<const TrackLibrary::Entry*> ok;
-    for (auto& e : tracks) if (e.analysed && e.bpm >= 20.0 && e.key >= 0) ok.push_back (&e);
+    struct T { const TrackLibrary::Entry* e; String lower; bool matches; };
+    std::vector<T> ok;                                  // analysed tracks, in the library's order
     const auto q = query.trim();
-    for (size_t i = 0; i < ok.size(); ++i)
-        for (size_t j = i + 1; j < ok.size(); ++j)
-        {
-            const auto& a = *ok[i];
-            const auto& b = *ok[j];
-            if (a.file == b.file || a.name.equalsIgnoreCase (b.name)) continue;
-            if (q.isNotEmpty() && ! a.name.containsIgnoreCase (q) && ! b.name.containsIgnoreCase (q)) continue;
-            Decks::MashupFit f;
-            if (! Decks::mashupFit (a.bpm, a.key, b.bpm, b.key, f) || f.score < 50.0f) continue;
-            // A is the one searched for, when a search names only one of them
-            if (q.isNotEmpty() && ! a.name.containsIgnoreCase (q) && b.name.containsIgnoreCase (q))
-            {
-                Decks::MashupFit g;
-                if (Decks::mashupFit (b.bpm, b.key, a.bpm, a.key, g)) { out.push_back ({ b, a, g }); continue; }
-            }
-            out.push_back ({ a, b, f });
-        }
-    std::stable_sort (out.begin(), out.end(), [] (const Pair& x, const Pair& y)
+    for (auto& e : tracks)
+        if (e.analysed && e.bpm >= 20.0 && isPositiveAndBelow (e.key, 24))
+            ok.push_back ({ &e, e.name.toLowerCase(), q.isEmpty() || e.name.containsIgnoreCase (q) });
+    if (ok.size() < 2 || maxPairs <= 0) return {};
+
+    // which keys can go together at all (B moved up to 2 semitones): checked before anything else
+    bool keysCan[24][24];
+    for (int a = 0; a < 24; ++a)
+        for (int b = 0; b < 24; ++b) { Decks::MashupFit f; keysCan[a][b] = Decks::mashupFit (120.0, a, 120.0, b, f); }
+
+    // by tempo, so each track only meets the ones within 8 % (counting half / double time)
+    std::vector<std::pair<double, int>> byTempo;
+    byTempo.reserve (ok.size());
+    for (int i = 0; i < (int) ok.size(); ++i) byTempo.push_back ({ ok[(size_t) i].e->bpm, i });
+    std::sort (byTempo.begin(), byTempo.end());
+
+    // the best maxPairs so far: a heap with the worst on top (higher score, then less stretch, then library order)
+    struct Cand { float score; double stretch; int a, b; bool swapped; Decks::MashupFit fit; };
+    auto better = [] (const Cand& x, const Cand& y)         // one consistent order: score to 0.01, then less stretch, then library order
     {
-        if (std::abs (x.fit.score - y.fit.score) > 0.01f) return x.fit.score > y.fit.score;
-        return std::abs (x.fit.stretch) < std::abs (y.fit.stretch);
-    });
-    if ((int) out.size() > maxPairs) out.resize ((size_t) maxPairs);
+        const auto sx = std::lround (x.score * 100.0f), sy = std::lround (y.score * 100.0f);
+        if (sx != sy) return sx > sy;
+        if (std::abs (x.stretch) != std::abs (y.stretch)) return std::abs (x.stretch) < std::abs (y.stretch);
+        return std::make_pair (x.a, x.b) < std::make_pair (y.a, y.b);
+    };
+    std::vector<Cand> best;
+    best.reserve ((size_t) maxPairs + 1);
+
+    const double lo = 1.0 / (1.0 + Decks::mashupMaxStretch), hi = 1.0 / (1.0 - Decks::mashupMaxStretch);
+    for (int i = 0; i < (int) ok.size(); ++i)
+    {
+        if ((i & 255) == 0 && stop && stop()) return {};
+        const auto& A = ok[(size_t) i];
+        for (double mul : { 1.0, 2.0, 0.5 })
+        {
+            // B's tempo x mul within 8 % of A's: bpmA / bpmB / mul - 1 in [-0.08, 0.08]
+            const double from = A.e->bpm * lo / mul - 1.0e-9, to = A.e->bpm * hi / mul + 1.0e-9;
+            auto it = std::lower_bound (byTempo.begin(), byTempo.end(), std::make_pair (from, -1));
+            for (; it != byTempo.end() && it->first <= to; ++it)
+            {
+                const int j = it->second;
+                if (j <= i) continue;                   // each pair once, A first in the library's order
+                const auto& B = ok[(size_t) j];
+                if (! keysCan[A.e->key][B.e->key] && ! keysCan[B.e->key][A.e->key]) continue;
+                if (q.isNotEmpty() && ! A.matches && ! B.matches) continue;
+                Decks::MashupFit f;
+                if (! Decks::mashupFit (A.e->bpm, A.e->key, B.e->bpm, B.e->key, f) || f.score < 50.0f) continue;
+                if (A.e->file == B.e->file || A.lower == B.lower) continue;
+                Cand c { f.score, f.stretch, i, j, false, f };
+                // A is the one searched for, when a search names only one of them
+                if (q.isNotEmpty() && ! A.matches && B.matches)
+                {
+                    Decks::MashupFit g;
+                    if (Decks::mashupFit (B.e->bpm, B.e->key, A.e->bpm, A.e->key, g)) c = { g.score, g.stretch, i, j, true, g };
+                }
+                if ((int) best.size() < maxPairs) { best.push_back (c); std::push_heap (best.begin(), best.end(), better); }
+                else if (better (c, best.front()))
+                {
+                    std::pop_heap (best.begin(), best.end(), better);
+                    best.back() = c;
+                    std::push_heap (best.begin(), best.end(), better);
+                }
+            }
+        }
+    }
+    std::sort (best.begin(), best.end(), better);
+    std::vector<Pair> out;
+    out.reserve (best.size());
+    for (auto& c : best)
+    {
+        const auto& a = *ok[(size_t) c.a].e;
+        const auto& b = *ok[(size_t) c.b].e;
+        out.push_back (c.swapped ? Pair { b, a, c.fit } : Pair { a, b, c.fit });
+    }
     return out;
 }
 
-void DecksPage::refreshPairs()
+void DecksPage::refreshPairs (int delayMs)
 {
-    const auto all = library.snapshot();
-    pairs = findPairs (all, search.getText());
+    ++pairGeneration;                                   // whatever is searching now is out of date
+    pairsDueAt = jmax (1u, Time::getMillisecondCounter() + (uint32) jmax (0, delayMs));
+}
+
+void DecksPage::startPairs()
+{
+    // in the background: on the message thread, a big library would freeze FlipKit64
+    pairsDueAt = 0;
+    const int gen = ++pairGeneration;
+    auto all = std::make_shared<std::vector<TrackLibrary::Entry>> (library.snapshot());
     int analysed = 0;
-    for (auto& e : all) if (e.analysed && e.bpm >= 20.0 && e.key >= 0) ++analysed;
-    pairTable.updateContent();
-    pairTable.repaint();
-    if (mashupMode)
-        mashupStatus = pairs.empty() ? (analysed < 2 ? String ("Pick a folder of songs first (Folder...)") : String ("No pairs fit yet: try more songs"))
-                                     : String ((int) pairs.size()) + " pairs from " + String (analysed) + " tracks, best first. Double-click one to try it";
+    for (auto& e : *all) if (e.analysed && e.bpm >= 20.0 && e.key >= 0) ++analysed;
+    const String query = search.getText();
+    if (pairs.empty()) mashupStatus = "Finding the best pairs among " + String (analysed) + " tracks...";
+    SafePointer<DecksPage> safe (this);
+    pairJobs.addJob ([this, safe, gen, all, analysed, query]
+    {
+        auto found = findPairs (*all, query, 300, [this, gen] { return closing.load() || pairGeneration.load() != gen; });
+        if (closing.load() || pairGeneration.load() != gen) return;
+        MessageManager::callAsync ([safe, gen, analysed, found = std::move (found)]() mutable
+        {
+            if (safe == nullptr || safe->pairGeneration.load() != gen) return;
+            safe->pairs = std::move (found);
+            safe->pairTracks = analysed;
+            safe->pairTable.updateContent();
+            safe->pairTable.repaint();
+            if (safe->mashupMode)
+                safe->mashupStatus = safe->pairs.empty()
+                    ? (analysed < 2 ? String ("Pick a folder of songs first (Folder...)") : String ("No pairs fit yet: try more songs"))
+                    : String ((int) safe->pairs.size()) + " pairs from " + String (analysed) + " tracks, best first. Double-click one to try it";
+        });
+    });
 }
 
 void DecksPage::setMashupMode (bool on)

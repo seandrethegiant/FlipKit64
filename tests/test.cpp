@@ -1,3 +1,4 @@
+#include <set>
 #include "../Source/PluginProcessor.h"
 #include "../Source/SamplerPage.h"
 #include "../Source/Network.h"
@@ -172,6 +173,97 @@ static void mashupTests()
         const auto many = DecksPage::findPairs (big, {});
         check ((int) many.size() == 300, "mashups: the list stops at 300 pairs");
         check (Time::getMillisecondCounterHiRes() - t0 < 1000.0, "mashups: 400 tracks pair up quickly");
+
+        // the fast search gives exactly what comparing every pair gives (0.9.17's way), on a varied library
+        auto brute = [] (const std::vector<TrackLibrary::Entry>& tracks, const String& query, int maxPairs)
+        {
+            std::vector<DecksPage::Pair> out;
+            std::vector<const TrackLibrary::Entry*> ok;
+            for (auto& e : tracks) if (e.analysed && e.bpm >= 20.0 && e.key >= 0) ok.push_back (&e);
+            const auto q = query.trim();
+            for (size_t i = 0; i < ok.size(); ++i)
+                for (size_t j = i + 1; j < ok.size(); ++j)
+                {
+                    const auto& a = *ok[i]; const auto& b = *ok[j];
+                    if (a.file == b.file || a.name.equalsIgnoreCase (b.name)) continue;
+                    if (q.isNotEmpty() && ! a.name.containsIgnoreCase (q) && ! b.name.containsIgnoreCase (q)) continue;
+                    Decks::MashupFit f;
+                    if (! Decks::mashupFit (a.bpm, a.key, b.bpm, b.key, f) || f.score < 50.0f) continue;
+                    if (q.isNotEmpty() && ! a.name.containsIgnoreCase (q) && b.name.containsIgnoreCase (q))
+                    {
+                        Decks::MashupFit g;
+                        if (Decks::mashupFit (b.bpm, b.key, a.bpm, a.key, g)) { out.push_back ({ b, a, g }); continue; }
+                    }
+                    out.push_back ({ a, b, f });
+                }
+            std::stable_sort (out.begin(), out.end(), [] (const DecksPage::Pair& x, const DecksPage::Pair& y)
+            {
+                if (std::abs (x.fit.score - y.fit.score) > 0.01f) return x.fit.score > y.fit.score;
+                return std::abs (x.fit.stretch) < std::abs (y.fit.stretch);
+            });
+            if ((int) out.size() > maxPairs) out.resize ((size_t) maxPairs);
+            return out;
+        };
+        Random rng (17);
+        std::vector<TrackLibrary::Entry> varied;
+        for (int i = 0; i < 700; ++i)
+            varied.push_back (entry (("Song " + String (i) + (i % 11 == 0 ? " remix" : "")).toRawUTF8(),
+                                     i % 50 == 0 ? 0.0 : 60.0 + rng.nextInt (120) + rng.nextInt (100) * 0.01, i % 37 == 0 ? -1 : rng.nextInt (24)));
+        varied.push_back (entry ("song 3", varied[3].bpm, varied[3].key));                 // the same name: never paired with Song 3
+        auto same = [] (const std::vector<DecksPage::Pair>& x, const std::vector<DecksPage::Pair>& y, String& why)
+        {
+            // the same scores row by row, and the same pairs (each with its A and B), except ties at the cut-off
+            if (x.size() != y.size()) { why = String ((int) x.size()) + " vs " + String ((int) y.size()) + " pairs"; return false; }
+            for (size_t i = 0; i < x.size(); ++i)
+                if (std::abs (x[i].fit.score - y[i].fit.score) > 0.011f) { why = "row " + String ((int) i) + " scores differ"; return false; }
+            const float cut = x.empty() ? 0.0f : x.back().fit.score + 0.02f;
+            std::set<std::pair<String, String>> sx, sy;
+            for (auto& p : x) if (p.fit.score > cut) sx.insert ({ p.a.name, p.b.name });
+            for (auto& p : y) if (p.fit.score > cut) sy.insert ({ p.a.name, p.b.name });
+            if (sx != sy) { why = "different pairs above the cut-off"; return false; }
+            return true;
+        };
+        auto bruteStrict = [&] (const String& q, int maxPairs)
+        {   // every pair the old way, then put in one consistent order (score to 0.01, less stretch, the order found)
+            auto all = brute (varied, q, 1 << 30);
+            std::stable_sort (all.begin(), all.end(), [] (const DecksPage::Pair& x, const DecksPage::Pair& y)
+            {
+                const auto sx = std::lround (x.fit.score * 100.0f), sy = std::lround (y.fit.score * 100.0f);
+                if (sx != sy) return sx > sy;
+                return std::abs (x.fit.stretch) < std::abs (y.fit.stretch);
+            });
+            if ((int) all.size() > maxPairs) all.resize ((size_t) maxPairs);
+            return all;
+        };
+        auto exact = [] (const std::vector<DecksPage::Pair>& x, const std::vector<DecksPage::Pair>& y, String& why)
+        {
+            if (x.size() != y.size()) { why = String ((int) x.size()) + " vs " + String ((int) y.size()) + " pairs"; return false; }
+            for (size_t i = 0; i < x.size(); ++i)
+                if (x[i].a.name != y[i].a.name || x[i].b.name != y[i].b.name || std::abs (x[i].fit.score - y[i].fit.score) > 1.0e-4f)
+                { why = "row " + String ((int) i) + ": " + x[i].a.name + " + " + x[i].b.name + " vs " + y[i].a.name + " + " + y[i].b.name; return false; }
+            return true;
+        };
+        for (const char* q : { "", "remix", "song 4" })
+            for (int maxPairs : { 300, 5000 })
+            {
+                String why;
+                const bool ok = exact (DecksPage::findPairs (varied, q, maxPairs), bruteStrict (q, maxPairs), why)
+                             && same (DecksPage::findPairs (varied, q, maxPairs), brute (varied, q, maxPairs), why = {}) | (maxPairs == 5000);
+                check (ok, "mashups: the fast search matches comparing every pair (search '" + String (q) + "', " + String (maxPairs) + " pairs) " + why);
+            }
+
+        // a library the size of a real music folder (17,000 songs): seconds, not minutes
+        std::vector<TrackLibrary::Entry> huge;
+        for (int i = 0; i < 17000; ++i)
+            huge.push_back (entry (("Track " + String (i)).toRawUTF8(), 70.0 + rng.nextInt (110) + rng.nextInt (100) * 0.01, rng.nextInt (24)));
+        const auto t1 = Time::getMillisecondCounterHiRes();
+        const auto hugePairs = DecksPage::findPairs (huge, {});
+        const double took = (Time::getMillisecondCounterHiRes() - t1) * 0.001;
+        check ((int) hugePairs.size() == 300 && took < 20.0, "mashups: 17,000 tracks pair up in " + String (took, 1) + " s");
+        std::atomic<int> polls { 0 };
+        const auto t2 = Time::getMillisecondCounterHiRes();
+        const auto stopped = DecksPage::findPairs (huge, {}, 300, [&] { return ++polls > 3; });
+        check (stopped.empty() && Time::getMillisecondCounterHiRes() - t2 < 1000.0, "mashups: a search can be stopped part way (a newer one, or closing)");
     }
 }
 
@@ -283,6 +375,23 @@ int main (int argc, char** argv)
     if (argc > 2 && String (argv[2]) == "mashups") { mashupTests(); std::printf ("%d failures\n", fails); return fails; }
     if (argc > 2 && String (argv[2]) == "songkit") { songKitTests(); std::printf ("%d failures\n", fails); return fails; }   // just these
    #endif
+    if (argc > 2 && String (argv[2]) == "bpm")      // analyse the given audio files: tempo, first beat, key
+    {
+        AudioFormatManager fm; fm.registerBasicFormats();
+        for (int i = 3; i < argc; ++i)
+        {
+            std::unique_ptr<AudioFormatReader> r (fm.createReaderFor (File (String (argv[i]))));
+            if (r == nullptr) { std::printf ("can't read %s\n", argv[i]); continue; }
+            SampleData s; s.sampleRate = r->sampleRate;
+            s.audio.setSize (2, (int) r->lengthInSamples);
+            r->read (&s.audio, 0, (int) r->lengthInSamples, 0, true, true);
+            const double t0 = Time::getMillisecondCounterHiRes();
+            const auto a = Decks::analyse (s);
+            std::printf ("%-60s %7.2f BPM  first beat %.3f s  key %d  (%.1f s)\n", File (String (argv[i])).getFileName().toRawUTF8(),
+                         a.bpm, a.beatOffset, a.key, (Time::getMillisecondCounterHiRes() - t0) / 1000.0);
+        }
+        return 0;
+    }
     const int A = padOfNote (36), B = padOfNote (37), C = padOfNote (38);
 
     {   // ---------------- basics with the test kit
@@ -2757,6 +2866,23 @@ int main (int argc, char** argv)
                    "grid ui: the fixed, locked grid is remembered with the track");
             v.lockButton.triggerClick();
             MessageManager::getInstance()->runDispatchLoopUntil (30);
+            {   // Auto: a grid tapped or nudged wrong goes back to the detected one
+                dk.bpm = 150.0; dp->saveGrid (0);
+                v.autoButton.triggerClick();
+                for (int i = 0; i < 200 && std::abs (dk.bpm.load() - 150.0) < 1e-9; ++i) MessageManager::getInstance()->runDispatchLoopUntil (20);
+                Decks::Analysis again; double s2 = 0;
+                check (std::abs (dk.bpm.load() - 100.0) < 0.3 && dp->getLibrary().cached (lib.getChildFile ("Am 100.wav"), again, s2)
+                       && std::abs (again.bpm - dk.bpm.load()) < 1e-9, "grid ui: Auto works the tempo out again (150 -> "
+                       + String (dk.bpm.load(), 2) + ") and remembers it");
+                // a deck counted at double time by Try it saves the track's own tempo
+                dp->tempoMul[0] = 2.0; dk.bpm = again.bpm * 2.0;
+                check (v.slideGrid (0.001) && dp->getLibrary().cached (lib.getChildFile ("Am 100.wav"), again, s2)
+                       && std::abs (again.bpm * 2.0 - dk.bpm.load()) < 1e-9, "grid ui: a doubled (Try it) deck saves the track's own tempo");
+                v.halfButton.triggerClick();
+                MessageManager::getInstance()->runDispatchLoopUntil (30);
+                check (dp->tempoMul[0] == 1.0 && dp->getLibrary().cached (lib.getChildFile ("Am 100.wav"), again, s2)
+                       && std::abs (again.bpm - dk.bpm.load()) < 1e-9, "grid ui: /2 by hand is saved as it shows");
+            }
             dk.bpm = bpm0; dk.beatOffset = off0;
             dk.seekReq = 0.0;
         }
