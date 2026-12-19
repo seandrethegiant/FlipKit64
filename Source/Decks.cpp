@@ -734,6 +734,40 @@ bool keysFit (int a, int b)
     return (a >= 12) == (b >= 12) && (d == 1 || d == 11);           // one step round the wheel
 }
 
+bool mashupFit (double bpmA, int keyA, double bpmB, int keyB, MashupFit& out)
+{
+    if (bpmA < 20.0 || bpmB < 20.0 || keyA < 0 || keyB < 0) return false;
+    MashupFit f;
+    double best = 1.0e9;
+    for (double mul : { 1.0, 2.0, 0.5 })
+    {
+        const double s = bpmA / (bpmB * mul) - 1.0;
+        if (std::abs (s) < std::abs (best) - 1.0e-9) { best = s; f.tempoMul = mul; }
+    }
+    if (std::abs (best) > mashupMaxStretch) return false;
+    f.stretch = best;
+
+    // keys: as they are, or B moved by up to 2 semitones (the smallest move wins)
+    float keyPenalty = -1.0f;
+    for (int k : { 0, 1, -1, 2, -2 })
+    {
+        const int kb = shifted (keyB, k);
+        if (camelotNumber (kb) == camelotNumber (keyA)) { f.keyShift = k; f.sameKey = true; keyPenalty = k == 0 ? 0.0f : 6.0f + 6.0f * std::abs (k); break; }
+        if (keysFit (keyA, kb)) { f.keyShift = k; f.sameKey = false; keyPenalty = (k == 0 ? 8.0f : 14.0f + 6.0f * std::abs (k)); break; }
+    }
+    if (keyPenalty < 0.0f) return false;
+    f.score = jlimit (0.0f, 100.0f, 100.0f - (float) std::abs (best) * 400.0f - keyPenalty - (std::abs (f.tempoMul - 1.0) > 0.1 ? 3.0f : 0.0f));
+    out = f;
+    return true;
+}
+
+String mashupKeyText (int keyA, int keyB, const MashupFit& f)
+{
+    String s = camelot (keyA) + " + " + camelot (keyB, f.keyShift);
+    if (f.keyShift != 0) s << "  (B " << (f.keyShift > 0 ? "+" : "") << f.keyShift << ")";
+    return s;
+}
+
 bool tempoFits (double a, double b, double tolerance)
 {
     if (a < 20.0 || b < 20.0) return false;

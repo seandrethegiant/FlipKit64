@@ -194,6 +194,14 @@ public:
     void refreshList();
     enum FitsFilter { fitsOff = 0, fitsA, fitsB };
     void setFits (int which);                           // show only tracks that mix with deck A or B
+
+    // ---- Mashups: the library's best pairs (tempo and key), and "Try it" to put one on the decks.
+    struct Pair { TrackLibrary::Entry a, b; Decks::MashupFit fit; };
+    static std::vector<Pair> findPairs (const std::vector<TrackLibrary::Entry>& tracks, const juce::String& search, int maxPairs = 300);
+    void setMashupMode (bool on);
+    bool inMashupMode() const { return mashupMode; }
+    const std::vector<Pair>& shownPairs() const { return pairs; }
+    void tryPair (int row);                             // A on deck A, B on deck B, synced at A's tempo, B's key moved, B's vocals off
     std::unique_ptr<DeckView> deckViews[Decks::numDecks];
 
 private:
@@ -233,6 +241,25 @@ private:
     bool sortForwards = true;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::Rectangle<int> mixerArea, finderArea;
+    // mashups
+    struct PairModel : public juce::TableListBoxModel
+    {
+        explicit PairModel (DecksPage& p) : page (p) {}
+        int getNumRows() override { return (int) page.pairs.size(); }
+        void paintRowBackground (juce::Graphics&, int row, int w, int h, bool selected) override;
+        void paintCell (juce::Graphics&, int row, int col, int w, int h, bool selected) override;
+        void cellDoubleClicked (int row, int, const juce::MouseEvent&) override { page.tryPair (row); }
+        DecksPage& page;
+    };
+    PairModel pairModel { *this };
+    juce::TableListBox pairTable { "Mashups", &pairModel };
+    juce::TextButton mashupsButton { "Mashups" }, tryButton { "Try it" };
+    std::vector<Pair> pairs;
+    bool mashupMode = false;
+    juce::String mashupStatus;                          // what the status line says in the Mashups view
+    void refreshPairs();
+    struct PendingTry { juce::File file; double tempoMul = 1.0; int keyShift = 0; bool muteVocals = false; };
+    PendingTry pendingTry[Decks::numDecks];             // applied once "Try it"'s track is on the deck
     std::array<double, 8> savedCues[Decks::numDecks];  // last hot cues remembered with each deck's track
     juce::File savedCuesFor[Decks::numDecks];
 };

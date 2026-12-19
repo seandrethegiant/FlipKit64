@@ -1073,7 +1073,7 @@ DecksPage::DecksPage (EditorContext& c) : ctx (c), proc (c.getProc())
     search.setColour (TextEditor::backgroundColourId, well());
     search.setColour (TextEditor::textColourId, text);
     search.setColour (TextEditor::outlineColourId, line);
-    search.onTextChange = [this] { refreshList(); };
+    search.onTextChange = [this] { refreshList(); if (mashupMode) refreshPairs(); };
     addAndMakeVisible (search);
     styleLabel (status, 11.0f);
     addAndMakeVisible (status);
@@ -1091,6 +1091,30 @@ DecksPage::DecksPage (EditorContext& c) : ctx (c), proc (c.getProc())
     table.setRowHeight (22);
     table.setMultipleSelectionEnabled (false);
     addAndMakeVisible (table);
+
+    // mashups
+    mashupsButton.setTooltip ("Show the best pairs of tracks for a mashup: tempos within 8 % (counting half / double time) and keys that fit, best first");
+    mashupsButton.setClickingTogglesState (false);
+    mashupsButton.onClick = [this] { setMashupMode (! mashupMode); };
+    tryButton.setTooltip ("Put the selected pair on the decks: A on deck A, B on deck B, both synced at A's tempo with keylock, "
+                          "B's key moved to fit and B's vocals muted (once its stems are split). Double-click a pair does the same");
+    tryButton.onClick = [this] { tryPair (pairTable.getSelectedRow()); };
+    for (auto* b : { &mashupsButton, &tryButton }) { styleButton (*b); addAndMakeVisible (b); }
+    {
+        auto& ph = pairTable.getHeader();
+        ph.addColumn ("Match", 1, 58, 40, 80, TableHeaderComponent::notSortable);
+        ph.addColumn ("Track A (vocals)", 2, 260, 80, -1, TableHeaderComponent::notSortable);
+        ph.addColumn ("Track B (music)", 3, 260, 80, -1, TableHeaderComponent::notSortable);
+        ph.addColumn ("Tempo", 4, 130, 60, 200, TableHeaderComponent::notSortable);
+        ph.addColumn ("Keys", 5, 130, 60, 200, TableHeaderComponent::notSortable);
+        ph.setStretchToFitActive (true);
+        ph.setColour (TableHeaderComponent::backgroundColourId, panel.brighter (0.05f));
+        ph.setColour (TableHeaderComponent::textColourId, text);
+        pairTable.setColour (ListBox::backgroundColourId, well());
+        pairTable.setRowHeight (22);
+        addChildComponent (pairTable);
+        tryButton.setVisible (false);
+    }
 
     if (library.getFolder().isDirectory()) library.setFolder (library.getFolder());   // look for anything new
     refreshList();
@@ -1266,6 +1290,17 @@ void DecksPage::loadTrack (int d, const File& file)
             dk.key = 0;
             dk.cue = 0.0;
             dk.setTrack (s);
+            if (auto& pt = safe->pendingTry[d]; pt.file == file)    // "Try it": this deck's part of the mashup
+            {
+                if (dk.bpm.load() >= 20.0) dk.bpm = dk.bpm.load() * pt.tempoMul;   // counted at double / half time (not saved)
+                dk.key = pt.keyShift;
+                dk.keylock = true;
+                dk.sync = dk.bpm.load() >= 20.0;
+                for (int st = 0; st < Decks::numStems; ++st) dk.stemOn[st] = ! (pt.muteVocals && st == Decks::vocals);
+                pt = {};
+                v.refreshButtons();
+                v.stemsChanged();
+            }
             v.trackChanged();
             safe->refreshList();
             if (auto stems = safe->library.stemsFor (file); ! stems.isEmpty()) safe->loadStems (d, stems);   // split before: back they come
@@ -1410,10 +1445,11 @@ void DecksPage::timerCallback()
         library.rememberCues (t->file, now);
     }
     // finder
-    if (const int ch = library.changes.load(); ch != seenChanges) { seenChanges = ch; refreshList(); }
+    if (const int ch = library.changes.load(); ch != seenChanges) { seenChanges = ch; refreshList(); if (mashupMode) refreshPairs(); }
     const int done = library.progressDone(), total = library.progressTotal();
     const String folderName = library.getFolder().isDirectory() ? library.getFolder().getFileName() : String ("no folder yet");
     status.setText (library.busy() && total > 0 && done < total ? "Working out tempo and key: " + String (done) + " of " + String (total)
+                    : mashupMode && mashupStatus.isNotEmpty() ? mashupStatus
                     : folderName + ": " + String ((int) shown.size()) + (fits != fitsOff || search.getText().isNotEmpty() ? " matching" : "") + " tracks",
                     dontSendNotification);
     repaint (mixerArea);
@@ -1493,8 +1529,14 @@ void DecksPage::resized()
     auto head = f.removeFromTop (26);
     head.removeFromLeft (58);
     folderButton.setBounds (head.removeFromLeft (80)); head.removeFromLeft (8);
-    toB.setBounds (head.removeFromRight (84)); head.removeFromRight (4);
-    toA.setBounds (head.removeFromRight (84)); head.removeFromRight (10);
+    mashupsButton.setBounds (head.removeFromLeft (84)); head.removeFromLeft (8);
+    {
+        auto loadArea = head.removeFromRight (172);
+        tryButton.setBounds (loadArea);
+        toB.setBounds (loadArea.removeFromRight (84)); loadArea.removeFromRight (4);
+        toA.setBounds (loadArea);
+    }
+    head.removeFromRight (10);
     fitsBButton.setBounds (head.removeFromRight (64)); head.removeFromRight (4);
     fitsAButton.setBounds (head.removeFromRight (64)); head.removeFromRight (10);
     search.setBounds (head.removeFromRight (jmin (180, head.getWidth() / 2)));
@@ -1502,4 +1544,114 @@ void DecksPage::resized()
     status.setBounds (head);
     f.removeFromTop (6);
     table.setBounds (f);
+    pairTable.setBounds (f);
+}
+
+// ------------------------------------------------------------------------------- mashups
+
+std::vector<DecksPage::Pair> DecksPage::findPairs (const std::vector<TrackLibrary::Entry>& tracks, const String& query, int maxPairs)
+{
+    std::vector<Pair> out;
+    std::vector<const TrackLibrary::Entry*> ok;
+    for (auto& e : tracks) if (e.analysed && e.bpm >= 20.0 && e.key >= 0) ok.push_back (&e);
+    const auto q = query.trim();
+    for (size_t i = 0; i < ok.size(); ++i)
+        for (size_t j = i + 1; j < ok.size(); ++j)
+        {
+            const auto& a = *ok[i];
+            const auto& b = *ok[j];
+            if (a.file == b.file || a.name.equalsIgnoreCase (b.name)) continue;
+            if (q.isNotEmpty() && ! a.name.containsIgnoreCase (q) && ! b.name.containsIgnoreCase (q)) continue;
+            Decks::MashupFit f;
+            if (! Decks::mashupFit (a.bpm, a.key, b.bpm, b.key, f) || f.score < 50.0f) continue;
+            // A is the one searched for, when a search names only one of them
+            if (q.isNotEmpty() && ! a.name.containsIgnoreCase (q) && b.name.containsIgnoreCase (q))
+            {
+                Decks::MashupFit g;
+                if (Decks::mashupFit (b.bpm, b.key, a.bpm, a.key, g)) { out.push_back ({ b, a, g }); continue; }
+            }
+            out.push_back ({ a, b, f });
+        }
+    std::stable_sort (out.begin(), out.end(), [] (const Pair& x, const Pair& y)
+    {
+        if (std::abs (x.fit.score - y.fit.score) > 0.01f) return x.fit.score > y.fit.score;
+        return std::abs (x.fit.stretch) < std::abs (y.fit.stretch);
+    });
+    if ((int) out.size() > maxPairs) out.resize ((size_t) maxPairs);
+    return out;
+}
+
+void DecksPage::refreshPairs()
+{
+    const auto all = library.snapshot();
+    pairs = findPairs (all, search.getText());
+    int analysed = 0;
+    for (auto& e : all) if (e.analysed && e.bpm >= 20.0 && e.key >= 0) ++analysed;
+    pairTable.updateContent();
+    pairTable.repaint();
+    if (mashupMode)
+        mashupStatus = pairs.empty() ? (analysed < 2 ? String ("Pick a folder of songs first (Folder...)") : String ("No pairs fit yet: try more songs"))
+                                     : String ((int) pairs.size()) + " pairs from " + String (analysed) + " tracks, best first. Double-click one to try it";
+}
+
+void DecksPage::setMashupMode (bool on)
+{
+    mashupMode = on;
+    mashupsButton.setToggleState (on, dontSendNotification);
+    table.setVisible (! on);
+    pairTable.setVisible (on);
+    for (auto* b : { &fitsAButton, &fitsBButton, &toA, &toB }) b->setVisible (! on);
+    tryButton.setVisible (on);
+    search.setTextToShowWhenEmpty (on ? "Search: pairs with this track" : "Search tracks", muted);
+    if (on) refreshPairs();
+    else mashupStatus = {};
+    repaint();
+}
+
+void DecksPage::tryPair (int row)
+{
+    if (! isPositiveAndBelow (row, (int) pairs.size())) { mashupStatus = "Pick a pair first"; return; }
+    const auto p = pairs[(size_t) row];
+    const bool bStems = ! library.stemsFor (p.b.file).isEmpty();
+    for (int d = 0; d < Decks::numDecks; ++d) proc.decks.deck[d].playing = false;
+    pendingTry[0] = { p.a.file, 1.0, 0, false };
+    pendingTry[1] = { p.b.file, p.fit.tempoMul, p.fit.keyShift, true };
+    if (! proc.hostPlaying.load()) proc.internalBpm = jlimit (40.0, 250.0, std::round (p.a.bpm * 10.0) / 10.0);   // A at its own tempo
+    loadTrack (0, p.a.file);
+    loadTrack (1, p.b.file);
+    String msg = "Trying " + p.a.name + " + " + p.b.name + ": press PLAY on both";
+    if (! bStems) msg << ". Split B's stems to drop its vocals";
+    mashupStatus = msg;
+}
+
+void DecksPage::PairModel::paintRowBackground (Graphics& g, int row, int, int, bool selected)
+{
+    if (selected) { g.fillAll (accent.withAlpha (0.35f)); return; }
+    if (row % 2) g.fillAll (Colours::white.withAlpha (0.03f));
+}
+
+void DecksPage::PairModel::paintCell (Graphics& g, int row, int col, int w, int h, bool)
+{
+    if (! isPositiveAndBelow (row, (int) page.pairs.size())) return;
+    const auto& p = page.pairs[(size_t) row];
+    String s;
+    Colour c = text;
+    switch (col)
+    {
+        case 1: s = String (roundToInt (p.fit.score)) + "%"; c = p.fit.score >= 85.0f ? Colours::limegreen : (p.fit.score >= 70.0f ? accent : muted); break;
+        case 2: s = p.a.name; break;
+        case 3: s = p.b.name; break;
+        case 4:
+        {
+            s = String (p.a.bpm, 1) + " / " + String (p.b.bpm, 1);
+            if (std::abs (p.fit.tempoMul - 1.0) > 0.1) s << (p.fit.tempoMul > 1.0 ? " x2" : " /2");
+            s << "  (" << (p.fit.stretch >= 0 ? "+" : "") << String (p.fit.stretch * 100.0, 1) << "%)";
+            break;
+        }
+        case 5: s = Decks::mashupKeyText (p.a.key, p.b.key, p.fit); break;
+        default: break;
+    }
+    g.setColour (c);
+    g.setFont (Font (12.5f, col == 1 ? Font::bold : Font::plain));
+    g.drawText (s, 6, 0, w - 8, h, (col == 2 || col == 3) ? Justification::centredLeft : Justification::centred, true);
 }

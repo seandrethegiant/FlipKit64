@@ -9,6 +9,7 @@
 #include "ScratchPanel.h"
 #include "DecksPage.h"
 #include "PopOut.h"
+#include "SongKit.h"
 
 class PadsPage;
 
@@ -131,6 +132,9 @@ public:
     void splitStemsRequested (const SamplePtr&) override;
     bool splitStemsThen (const SamplePtr&, std::function<void (const juce::Array<juce::File>&)>) override;
     void runStemSplit (const SamplePtr&, std::function<void (const juce::File& folder, const juce::Array<juce::File>&)>);
+    void songToKitRequested (const SamplePtr&) override;
+    void songToKitPrepare (const SamplePtr&, const juce::Array<juce::File>& stems);
+    void songToKitPick (const SongKit::Prepared&);
    #endif
     void easyLayoutChanged (int layout) override;
     void transportButtonsChanged() override;

@@ -9,6 +9,9 @@
 #include "../Source/SongPanel.h"
 #include "../Source/SectionFinder.h"
 #include "../Source/DecksPage.h"
+#if FLIPKIT_STEMS
+ #include "../Source/SongKit.h"
+#endif
 #include <cstdio>
 using namespace juce;
 
@@ -121,9 +124,165 @@ static double hitFreq (PadRomplerProcessor& p, int note, double fromSec, double 
     return zc > 1 ? (zc - 1) * SR / (double) (last - first) : 0.0;
 }
 
-int main (int, char** argv)
+static void mashupTests()
+{
+    {   // ---------------- Mashup matchmaker (0.9.17)
+        Decks::MashupFit f;
+        const int Am = 12 + 9, Em = 12 + 4, Cmaj = 0, Dm = 12 + 2, Fsharp = 6, Bbm = 12 + 10;
+        check (Decks::mashupFit (120.0, Am, 120.0, Am, f) && f.score > 99.0f && f.keyShift == 0 && f.sameKey, "mashups: same tempo and key is a perfect match");
+        check (Decks::mashupFit (120.0, Am, 118.0, Cmaj, f) && f.sameKey && f.keyShift == 0 && std::abs (f.stretch - (120.0 / 118.0 - 1.0)) < 1e-9,
+               "mashups: relative major counts as the same key, B stretched to A's tempo");
+        check (Decks::mashupFit (120.0, Am, 120.0, Em, f) && ! f.sameKey && f.keyShift == 0, "mashups: one step round the wheel fits as it is");
+        check (Decks::mashupFit (120.0, Am, 120.0, Bbm, f) && f.keyShift == -1 && f.sameKey, "mashups: B a semitone up is moved down one");
+        check (! Decks::mashupFit (120.0, Am, 120.0, Fsharp + 12 - 12 + 0, f) || f.keyShift != 0, "mashups: a far key needs a move or doesn't fit");
+        check (Decks::mashupFit (170.0, Dm, 86.0, Dm, f) && std::abs (f.tempoMul - 2.0) < 1e-9 && std::abs (f.stretch) < 0.02, "mashups: half time counts (86 as 172)");
+        check (! Decks::mashupFit (120.0, Am, 100.0, Am, f), "mashups: 20 % apart doesn't fit");
+        check (! Decks::mashupFit (120.0, -1, 120.0, Am, f) && ! Decks::mashupFit (0.0, Am, 120.0, Am, f), "mashups: unknown tempo or key never fits");
+        Decks::MashupFit near, far;
+        Decks::mashupFit (120.0, Am, 119.0, Am, near); Decks::mashupFit (120.0, Am, 112.0, Am, far);
+        check (near.score > far.score, "mashups: less stretch scores higher");
+        check (Decks::mashupKeyText (Am, Bbm, f.keyShift == -1 ? f : f).isNotEmpty(), "mashups: key text");
+        Decks::mashupFit (120.0, Am, 120.0, Bbm, f);
+        check (Decks::mashupKeyText (Am, Bbm, f) == "8A + 8A  (B -1)", "mashups: key text says how B moves (" + Decks::mashupKeyText (Am, Bbm, f) + ")");
+
+        auto entry = [] (const char* name, double bpm, int key)
+        {
+            TrackLibrary::Entry e; e.name = name; e.file = File::getSpecialLocation (File::tempDirectory).getChildFile (String (name) + ".mp3");
+            e.bpm = bpm; e.key = key; e.analysed = true; return e;
+        };
+        std::vector<TrackLibrary::Entry> lib { entry ("Alpha", 120.0, Am), entry ("Bravo", 121.0, Am), entry ("Charlie", 97.0, Am),
+                                               entry ("Delta", 60.5, Em), entry ("Echo", 128.0, Fsharp), entry ("Unknown", 0.0, -1) };
+        auto pairs = DecksPage::findPairs (lib, {});
+        auto has = [&] (const char* a, const char* b)
+        {
+            for (auto& p : pairs) if ((p.a.name == a && p.b.name == b) || (p.a.name == b && p.b.name == a)) return true;
+            return false;
+        };
+        check (has ("Alpha", "Bravo") && has ("Alpha", "Delta") && ! has ("Alpha", "Charlie") && ! has ("Alpha", "Echo") && ! has ("Alpha", "Unknown"),
+               "mashups: finds the pairs that fit and only those (" + String ((int) pairs.size()) + ")");
+        check (! pairs.empty() && pairs.front().a.name == "Alpha" && pairs.front().b.name == "Bravo", "mashups: the best pair comes first");
+        for (size_t i = 1; i < pairs.size(); ++i)
+            if (pairs[i].fit.score > pairs[i - 1].fit.score + 0.01f) { check (false, "mashups: sorted best first"); break; }
+        auto searched = DecksPage::findPairs (lib, "delta");
+        check (! searched.empty() && std::all_of (searched.begin(), searched.end(), [] (const DecksPage::Pair& p) { return p.a.name == "Delta"; }),
+               "mashups: a search keeps pairs with that track, and puts it as A");
+        std::vector<TrackLibrary::Entry> big;
+        for (int i = 0; i < 400; ++i) big.push_back (entry (("T" + String (i)).toRawUTF8(), 120.0 + (i % 7), Am));
+        const auto t0 = Time::getMillisecondCounterHiRes();
+        const auto many = DecksPage::findPairs (big, {});
+        check ((int) many.size() == 300, "mashups: the list stops at 300 pairs");
+        check (Time::getMillisecondCounterHiRes() - t0 < 1000.0, "mashups: 400 tracks pair up quickly");
+    }
+}
+
+#if FLIPKIT_STEMS
+static void songKitTests()
+{
+    {   // ---------------- Song to kit (0.9.16)
+        using namespace SongKit;
+        // the grid helpers
+        check (std::abs (barAtOrAfter (0.3, 120.0, 0.5) - 0.5) < 1e-9, "song kit: first bar at the downbeat");
+        check (std::abs (barAtOrAfter (2.49, 120.0, 0.5) - 2.5) < 1e-9, "song kit: a hair before a bar counts as that bar");
+        check (std::abs (barAtOrAfter (2.6, 120.0, 0.5) - 4.5) < 1e-9, "song kit: past a bar line goes to the next");
+        check (sectionBars (0.0, 64.0, 120.0, 0.0).size() == (size_t) maxBars, "song kit: 8 bars from a long section");
+        check (sectionBars (32.0, 40.0, 120.0, 0.0).size() == 4, "song kit: a 4-bar section gives 4 bars");
+        check (sectionBars (0.0, 1.0, 120.0, 0.0).empty(), "song kit: shorter than a bar gives none");
+        check (rowPads (0).front() == 0 && rowPads (7).back() == 63 && PadLayout::noteForPad (rowPads (7).front()) == 36,
+               "song kit: rows read from the top, bottom-left pad is note 36");
+
+        // a made-up song: 120 BPM (2 s bars), 24 bars, six stems
+        const double sr = 44100.0, bar = 2.0;
+        const int bars = 24, n = (int) (sr * bar * bars);
+        auto makeStem = [&] (std::function<float (double t, int i)> f)
+        {
+            auto s = std::make_shared<SampleData>();
+            s->sampleRate = sr; s->audio.setSize (2, n);
+            for (int i = 0; i < n; ++i) { const float v = f (i / sr, i); s->audio.setSample (0, i, v); s->audio.setSample (1, i, v); }
+            return s;
+        };
+        Random rng (7);
+        std::vector<float> noise ((size_t) n);
+        for (auto& v : noise) v = rng.nextFloat() * 2.0f - 1.0f;
+        auto drums = makeStem ([&] (double t, int i)
+        {
+            const double beat = std::fmod (t, 0.5), eighth = std::fmod (t, 0.25);
+            const int beatNo = (int) (t / 0.5) % 4;
+            float v = 0.0f;
+            if (beatNo == 0 || beatNo == 2) v += 0.8f * (float) (std::sin (2.0 * MathConstants<double>::pi * 55.0 * beat) * std::exp (-beat * 18.0));   // kick
+            if (beatNo == 1 || beatNo == 3) v += 0.5f * noise[(size_t) i] * (float) std::exp (-beat * 25.0)
+                                               + 0.3f * (float) (std::sin (2.0 * MathConstants<double>::pi * 190.0 * beat) * std::exp (-beat * 25.0));   // snare
+            if (eighth > 0.12 && eighth < 0.17) { const double h = eighth - 0.12; v += 0.35f * (noise[(size_t) i] - noise[(size_t) jmax (0, i - 1)]) * (float) std::exp (-h * 90.0); }   // hat (off-beat 16ths)
+            return v;
+        });
+        auto tone = [&] (double f, float a) { return makeStem ([=] (double t, int) { return a * (float) std::sin (2.0 * MathConstants<double>::pi * f * t); }); };
+        auto vocals = makeStem ([&] (double t, int) { return (t >= 20.0 && t < 24.0) ? 0.3f * (float) std::sin (2.0 * MathConstants<double>::pi * 440.0 * t) : 0.0f; });   // bars 11-12 only
+        auto guitar = makeStem ([] (double, int) { return 0.0f; });                                          // no guitar at all
+        Prepared prep;
+        prep.track = File::getSpecialLocation (File::tempDirectory).getChildFile ("Test Song.wav");
+        prep.seconds = bar * bars;
+        prep.analysis.bpm = 120.0; prep.analysis.beatOffset = 0.0;
+        prep.parts = { { 0.0, SongSections::intro }, { 16.0, SongSections::chorus }, { 32.0, SongSections::verse } };
+        auto set = std::make_shared<Decks::StemSet>();
+        set->stem[Decks::drums] = drums; set->stem[Decks::bass] = tone (55.0, 0.4f); set->stem[Decks::other] = tone (330.0, 0.2f);
+        set->stem[Decks::vocals] = vocals; set->stem[Decks::guitar] = guitar; set->stem[Decks::piano] = tone (262.0, 0.2f);
+        prep.stems = set;
+
+        check (sectionLabel (prep, 1).startsWith ("Chorus") && sectionLabel (prep, 1).contains ("bar 9, 8 bars"),
+               "song kit: section menu says where and how long (" + sectionLabel (prep, 1) + ")");
+
+        PadRomplerProcessor kp; kp.prepareToPlay (SR, BS);
+        kp.assignRegion (63, makeTone (1.0, 100.0f), 0, 1, "old");
+        const auto r = build (kp, prep, 1);
+        check (r.error.isEmpty(), "song kit: builds (" + r.error + ")");
+        auto padsIn = [&] (int row) { int c = 0; for (int pd : rowPads (row)) if (kp.getPad (pd) != nullptr && ! kp.getPad (pd)->layers.empty()) ++c; return c; };
+        check (padsIn (0) == 8 && padsIn (1) == 8, "song kit: drums and bass rows have 8 bars");
+        check (padsIn (2) == 2, "song kit: vocals only where they sing (" + String (padsIn (2)) + " pads)");
+        check (padsIn (3) == 8 && padsIn (4) == 0 && padsIn (5) == 8, "song kit: other and piano full, silent guitar row empty");
+        check (r.barPads == 34 && r.silent == 14, "song kit: counts (" + String (r.barPads) + " bars, " + String (r.silent) + " silent)");
+        check (padsIn (6) + padsIn (7) == r.hitPads && r.hitPads >= 8, "song kit: drum hits on the two bottom rows (" + String (r.hitPads) + ")");
+        check (kp.getPad (63)->layers.empty() || kp.getPad (63)->name != "old", "song kit: replaces the old kit");
+
+        const auto first = kp.getPad (rowPads (0)[0]);
+        check (first->stretchOn && first->stretchSync && std::abs (first->srcBpm - 120.0f) < 0.01f && first->choke == 1 && first->mono
+               && first->play == PlayMode::OneShot, "song kit: bar pads are synced, mono, one choke group per row");
+        check (kp.getPad (rowPads (1)[3])->choke == 2 && kp.getPad (rowPads (5)[0])->choke == 6, "song kit: rows get choke groups 1-6");
+        {
+            const auto& L = first->layers.front()->audio;
+            const double len = (double) L.getNumSamples();
+            check (std::abs (len - 8 * bar * sr) < 2.0, "song kit: a stem file holds exactly the 8 bars");
+            check (std::abs ((first->end - first->start) * len - bar * sr) < 2.0, "song kit: each pad is exactly one bar");
+            const auto f3 = kp.getPad (rowPads (0)[3]);
+            check (std::abs (f3->start * len - 3 * bar * sr) < 2.0, "song kit: the 4th pad starts at bar 4");
+            check (first->layers.front()->file.getParentDirectory().getFileName() == "Test Song kit"
+                   && first->layers.front()->file.existsAsFile(), "song kit: files saved in <song> kit");
+        }
+        {   // hits: darkest first, brightest last, and each starts on a hit
+            const auto lo = kp.getPad (rowPads (7)[0]), hiPad = kp.getPad (rowPads (r.hitPads > 8 ? 6 : 7)[(size_t) ((r.hitPads - 1) % 8)]);
+            check (lo->name.contains ("low") && hiPad->name.contains ("high"), "song kit: hits go from low (" + lo->name + ") to high (" + hiPad->name + ")");
+            const auto& d = lo->layers.front()->audio;
+            const int st = (int) std::llround (lo->start * d.getNumSamples());
+            const double inBeat = std::fmod (st / sr, 0.5);
+            check (inBeat < 0.01 || inBeat > 0.49, "song kit: the lowest hit is a kick, on the beat");
+            check (! lo->stretchOn, "song kit: hits aren't stretched");
+        }
+        {   // plays: a synced bar pad at a different tempo still sounds
+            kp.hostBpm = 100.0;
+            check (run (kp, 200, PadLayout::noteForPad (rowPads (1)[0])) > 0.01f, "song kit: a bass bar plays");
+            silence (kp);
+        }
+        check (build (kp, prep, 0).barPads > 0, "song kit: the intro builds too");
+        PadRomplerProcessor::recordingsFolder().getChildFile ("Edits").getChildFile ("Test Song kit").deleteRecursively();
+    }
+}
+#endif
+
+int main (int argc, char** argv)
 {
     ScopedJuceInitialiser_GUI init;
+   #if FLIPKIT_STEMS
+    if (argc > 2 && String (argv[2]) == "mashups") { mashupTests(); std::printf ("%d failures\n", fails); return fails; }
+    if (argc > 2 && String (argv[2]) == "songkit") { songKitTests(); std::printf ("%d failures\n", fails); return fails; }   // just these
+   #endif
     const int A = padOfNote (36), B = padOfNote (37), C = padOfNote (38);
 
     {   // ---------------- basics with the test kit
@@ -2525,6 +2684,49 @@ int main (int, char** argv)
         check (dp->getLibrary().cached (lib.getChildFile ("Am 100.wav"), remembered, secs) && std::abs (remembered.bpm - e1.bpm) < 0.01 && std::abs (secs - 40.0) < 0.1,
                "finder: remembers results (no second analysis)");
 
+        {   // ---- Mashups view and "Try it" (0.9.17)
+            const double bpmBefore = q3.internalBpm.load();
+            dp->setMashupMode (true);
+            MessageManager::getInstance()->runDispatchLoopUntil (50);
+            const auto& prs = dp->shownPairs();
+            check (dp->inMashupMode() && ! prs.empty(), "mashups ui: lists pairs (" + String ((int) prs.size()) + ")");
+            const bool amC = ! prs.empty() && ((prs.front().a.name == "Am 100" && prs.front().b.name == "C major 102")
+                                              || (prs.front().a.name == "C major 102" && prs.front().b.name == "Am 100"));
+            check (amC, "mashups ui: A minor at 100 and C major at 102 are the best pair");
+            bool fsharp = false;
+            for (auto& p : prs) if (p.a.name == "F#m 128" || p.b.name == "F#m 128") fsharp = true;
+            check (! fsharp, "mashups ui: a track 25 % faster isn't paired");
+            if (auto* snap = std::getenv ("FLIPKIT_SNAP_MASHUPS"))
+            {
+                auto img = pe->createComponentSnapshot (pe->getLocalBounds());
+                FileOutputStream os { File (String (snap)) }; os.setPosition (0); os.truncate();
+                PNGImageFormat().writeImageToStream (img, os);
+            }
+            if (amC)
+            {
+                const auto pr = prs.front();
+                dp->tryPair (0);
+                for (int i = 0; i < 300 && (q3.decks.deck[0].track() == nullptr || q3.decks.deck[1].track() == nullptr
+                                            || q3.decks.deck[1].track()->file.getFileNameWithoutExtension() != pr.b.name); ++i)
+                    MessageManager::getInstance()->runDispatchLoopUntil (50);
+                MessageManager::getInstance()->runDispatchLoopUntil (100);
+                auto& da = q3.decks.deck[0];
+                auto& db = q3.decks.deck[1];
+                check (da.track() != nullptr && db.track() != nullptr && da.track()->file.getFileNameWithoutExtension() == pr.a.name
+                       && db.track()->file.getFileNameWithoutExtension() == pr.b.name, "mashups ui: Try it puts A on deck A and B on deck B");
+                check (da.sync.load() && db.sync.load() && da.keylock.load() && db.keylock.load(), "mashups ui: both synced, with keylock");
+                check (std::abs (q3.internalBpm.load() - std::round (pr.a.bpm * 10.0) / 10.0) < 0.01, "mashups ui: the master tempo is A's own");
+                check (db.key.load() == pr.fit.keyShift && ! db.stemOn[Decks::vocals].load() && db.stemOn[Decks::drums].load()
+                       && da.stemOn[Decks::vocals].load(), "mashups ui: B's key moved to fit, B's vocals off, A's on");
+                check (! da.playing.load() && ! db.playing.load(), "mashups ui: nothing starts playing by itself");
+                for (auto* d : { &da, &db }) { d->sync = false; for (auto& on : d->stemOn) on = true; d->key = 0; }
+                db.setTrack (nullptr);
+            }
+            dp->setMashupMode (false);
+            check (! dp->inMashupMode(), "mashups ui: back to the track list");
+            q3.internalBpm = bpmBefore;
+        }
+
         dp->loadTrack (0, lib.getChildFile ("Am 100.wav"));
         for (int i = 0; i < 200 && q3.decks.deck[0].track() == nullptr; ++i) MessageManager::getInstance()->runDispatchLoopUntil (50);
         check (q3.decks.deck[0].track() != nullptr && std::abs (q3.decks.deck[0].bpm.load() - 100.0) < 0.3 && q3.decks.deck[0].trackKey.load() == 21,
@@ -3104,6 +3306,12 @@ int main (int, char** argv)
         }
         ed->setTheme (defaultTheme(), false);
     }
+
+   #if FLIPKIT_STEMS
+    songKitTests();
+   #endif
+
+    mashupTests();
 
     std::printf ("%d failures\n", fails);
     return fails;

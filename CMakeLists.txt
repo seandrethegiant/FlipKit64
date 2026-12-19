@@ -1,12 +1,12 @@
 cmake_minimum_required(VERSION 3.22)
-project(FlipKit64 VERSION 0.9.15)
+project(FlipKit64 VERSION 0.9.17)
 
 # Path to JUCE 7 (tested with 7.0.12). Default: a JUCE folder next to this one.
 set(JUCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../JUCE" CACHE PATH "Path to the JUCE source tree")
 add_subdirectory(${JUCE_DIR} ${CMAKE_BINARY_DIR}/JUCE)
 
 juce_add_plugin(FlipKit64
-    VERSION 0.9.15
+    VERSION 0.9.17
     COMPANY_NAME "seandrethegiant"
     BUNDLE_ID com.seandrethegiant.flipkit64
     PRODUCT_NAME "FlipKit64"
@@ -50,7 +50,7 @@ target_compile_features(FlipKit64 PRIVATE cxx_std_17)
 target_include_directories(FlipKit64 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty)
 
 target_compile_definitions(FlipKit64 PUBLIC
-    FLIPKIT_VERSION_LABEL="0.9.15 beta"
+    FLIPKIT_VERSION_LABEL="0.9.17 beta"
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
@@ -106,7 +106,7 @@ if (FLIPKIT_STEMS)
         URL https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-x64-1.22.0.tgz
         URL_HASH SHA256=8344d55f93d5bc5021ce342db50f62079daf39aaafb5d311a451846228be49b3)
     FetchContent_MakeAvailable(ort_headers)
-    target_sources(FlipKit64 PRIVATE Source/StemSeparator.cpp Source/StemJob.cpp)
+    target_sources(FlipKit64 PRIVATE Source/StemSeparator.cpp Source/StemJob.cpp Source/SongKit.cpp)
     target_include_directories(FlipKit64 PRIVATE ${ort_headers_SOURCE_DIR}/include)
     target_compile_definitions(FlipKit64 PUBLIC FLIPKIT_STEMS=1)
 endif()
@@ -119,11 +119,11 @@ option(PADROMPLER_TESTS "Build offline audio tests" OFF)
 if (PADROMPLER_TESTS)
     juce_add_console_app(rompler_test)
     target_sources(rompler_test PRIVATE tests/test.cpp Source/PluginProcessor.cpp Source/ExternalMidi.cpp Source/PluginEditor.cpp Source/SamplerPage.cpp Source/SequencerPage.cpp Source/SongPanel.cpp Source/KeysRoll.cpp Source/EnvelopeEditor.cpp Source/Lights.cpp Source/KitFill.cpp Source/SampleSearch.cpp Source/Network.cpp Source/NetBrowser.cpp Source/PreviewStrip.cpp Source/Theme.cpp Source/ScratchPanel.cpp Source/Decks.cpp Source/DecksPage.cpp Source/SongSections.cpp Source/SectionFinder.cpp)
-    target_compile_definitions(rompler_test PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_FLAC=1 JUCE_USE_OGGVORBIS=1 JUCE_USE_MP3AUDIOFORMAT=1 JucePlugin_Name="FlipKit64" FLIPKIT_VERSION_LABEL="0.9.15 beta" FLIPKIT_DEV=1 JUCE_MODAL_LOOPS_PERMITTED=1)
+    target_compile_definitions(rompler_test PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_FLAC=1 JUCE_USE_OGGVORBIS=1 JUCE_USE_MP3AUDIOFORMAT=1 JucePlugin_Name="FlipKit64" FLIPKIT_VERSION_LABEL="0.9.17 beta" FLIPKIT_DEV=1 JUCE_MODAL_LOOPS_PERMITTED=1)
     target_include_directories(rompler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty)
     target_link_libraries(rompler_test PRIVATE juce::juce_audio_utils juce::juce_audio_formats juce::juce_recommended_config_flags FlipKitModels)
     if (FLIPKIT_STEMS)
-        target_sources(rompler_test PRIVATE Source/StemSeparator.cpp Source/StemJob.cpp)
+        target_sources(rompler_test PRIVATE Source/StemSeparator.cpp Source/StemJob.cpp Source/SongKit.cpp)
         target_include_directories(rompler_test PRIVATE ${ort_headers_SOURCE_DIR}/include)
         target_compile_definitions(rompler_test PRIVATE FLIPKIT_STEMS=1)
     endif()

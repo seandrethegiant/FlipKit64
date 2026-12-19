@@ -104,6 +104,21 @@ namespace Decks
     // Tempos that mix: within `tolerance` of each other, also counting half / double time.
     bool tempoFits (double a, double b, double tolerance = 0.06);
 
+    // Mashups: how well track B goes with track A, played at A's tempo.
+    struct MashupFit
+    {
+        float score = 0.0f;        // 0..100
+        double stretch = 0.0;      // how much B is sped up (+) or slowed down (-) at A's tempo: 0.02 = 2 %
+        double tempoMul = 1.0;     // B counted at double (2) or half (0.5) time to get there
+        int keyShift = 0;          // semitones to move B (with keylock) so the keys fit
+        bool sameKey = false;      // the same key or its relative major / minor (else one step round the wheel)
+    };
+    constexpr double mashupMaxStretch = 0.08;
+    // False when they don't fit: more than 8 % apart (counting half / double time), or keys that don't fit
+    // even with B moved up to 2 semitones. Unknown tempo or key never fits.
+    bool mashupFit (double bpmA, int keyA, double bpmB, int keyB, MashupFit& out);
+    juce::String mashupKeyText (int keyA, int keyB, const MashupFit&);   // "8A + 9A", "8A + 7B (B +1)"
+
     // Tap tempo: tap along with the beat. Gives the tempo and when the beats fall.
     struct TapTempo
     {

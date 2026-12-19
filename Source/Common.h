@@ -56,6 +56,7 @@ struct EditorContext
     // Split a sample into stems, then hand over the six files (drums, bass, other, vocals, guitar, piano).
     // Returns false when this build can't split stems.
     virtual bool splitStemsThen (const SamplePtr&, std::function<void (const juce::Array<juce::File>&)>) { return false; }
+    virtual void songToKitRequested (const SamplePtr&) {}      // "Song to kit...": a whole song -> a kit of stem bars and drum hits
     virtual void easyLayoutChanged (int) {}
     virtual void transportButtonsChanged() {}
     virtual void velocityModeChanged (int) {}

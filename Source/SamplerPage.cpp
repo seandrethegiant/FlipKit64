@@ -824,6 +824,16 @@ SamplerPage::SamplerPage (EditorContext& c) : ctx (c), proc (c.getProc())
         if (s == nullptr) { sliceInfo.setText ("Load a sample first", dontSendNotification); return; }
         ctx.splitStemsRequested (s);
     };
+    styleButton (songKitButton); addAndMakeVisible (songKitButton);
+    songKitButton.setColour (TextButton::buttonColourId, accent.darker (0.35f));
+    songKitButton.setTooltip ("Turn this song into a kit: split it into stems, pick a section (verse, chorus...) and get each stem's bars on a row of pads "
+                              "(drums, bass, vocals, other, guitar, piano, from the top), in sync with the tempo, plus drum hits on the two bottom rows");
+    songKitButton.onClick = [this]
+    {
+        auto s = wave.getSample();
+        if (s == nullptr) { sliceInfo.setText ("Load a song first", dontSendNotification); return; }
+        ctx.songToKitRequested (s);
+    };
    #endif
     chopButton.setColour (TextButton::buttonColourId, accent.darker (0.35f));
     chopButton.onClick = [this] { doChop(); };
@@ -1696,6 +1706,7 @@ void SamplerPage::resized()
         stopSoundsButton.setBounds (r.removeFromRight (92)); r.removeFromRight (6);
        #if FLIPKIT_STEMS
         splitStemsButton.setBounds (r.removeFromRight (104)); r.removeFromRight (6);
+        songKitButton.setBounds (r.removeFromRight (104)); r.removeFromRight (6);
        #endif
         fileLabel.setBounds (r);
     }

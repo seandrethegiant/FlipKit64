@@ -802,6 +802,7 @@ PadRomplerEditor::~PadRomplerEditor()
     if (settings != nullptr) settings->saveIfNeeded();
    #if FLIPKIT_STEMS
     StemJob::cancelAndWait();            // never leave the separation thread running after the editor (or plugin) goes
+    SongKit::cancelAndWait();
    #endif
     proc.onPadsChanged = nullptr;
     proc.samplerView = false;
@@ -1316,6 +1317,92 @@ void PadRomplerEditor::splitStemsRequested (const SamplePtr& sample)
             if (r == 100) folder.revealToUser();
             else if (r > 0 && safe != nullptr && r <= stems.size()) safe->openInSampler (stems[r - 1]);
         });
+    });
+}
+
+// ---- Song to kit: split (or reuse the stems), find the grid and sections (or reuse them), pick a section, build.
+void PadRomplerEditor::songToKitRequested (const SamplePtr& sample)
+{
+    if (sample == nullptr) return;
+    if (SongKit::busy() || StemJob::busy())
+    {
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Song to kit", "Something is already being split. Wait for it to finish, or cancel it first.");
+        return;
+    }
+    SafePointer<PadRomplerEditor> safe (this);
+    auto& lib = decksPage.getLibrary();
+    if (auto stems = lib.stemsFor (sample->file); stems.size() == Decks::numStems)   // split before (here or on a deck): reuse them
+    {
+        songToKitPrepare (sample, stems);
+        return;
+    }
+    runStemSplit (sample, [safe, sample] (const File&, const Array<File>& stems)
+    {
+        if (safe == nullptr || stems.size() != Decks::numStems) return;
+        auto& l = safe->decksPage.getLibrary();
+        l.rememberStems (sample->file, stems);      // the decks get them too, and the next Song to kit skips the split
+        l.changes.fetch_add (1);
+        safe->songToKitPrepare (sample, stems);
+    });
+}
+
+void PadRomplerEditor::songToKitPrepare (const SamplePtr& sample, const Array<File>& stems)
+{
+    auto& lib = decksPage.getLibrary();
+    Decks::Analysis grid;
+    double seconds = 0.0;
+    const bool haveGrid = lib.cached (sample->file, grid, seconds) && grid.bpm >= 20.0;   // a grid fixed on a deck wins
+    std::vector<SectionFinder::Part> parts;
+    const bool haveParts = lib.sectionsFor (sample->file, parts) && ! parts.empty();
+    SafePointer<PadRomplerEditor> safe (this);
+    SongKit::prepare (proc, sample, stems, haveGrid ? &grid : nullptr, haveParts ? &parts : nullptr,
+                      [safe] (const String& error, const SongKit::Prepared& p)
+    {
+        if (safe == nullptr) return;
+        if (error.isNotEmpty())
+        {
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Song to kit", error);
+            return;
+        }
+        auto& l = safe->decksPage.getLibrary();
+        if (p.analysisIsNew) l.remember (p.track, p.analysis, p.seconds);
+        if (p.partsAreNew) l.rememberSections (p.track, p.parts);
+        l.flush();
+        l.changes.fetch_add (1);
+        safe->songToKitPick (p);
+    });
+}
+
+void PadRomplerEditor::songToKitPick (const SongKit::Prepared& p)
+{
+    PopupMenu m;
+    m.addSectionHeader ("Song to kit: which part of " + p.track.getFileNameWithoutExtension() + "?");
+    m.addSectionHeader (p.plainBlocks ? String ("(no sections found: here it is in 8-bar blocks)")
+                                      : String ("Each stem's first 8 bars of it go on a row of pads"));
+    for (int i = 0; i < (int) p.parts.size(); ++i)
+    {
+        const auto bars = SongKit::sectionBars (p.parts[(size_t) i].start, SongKit::sectionEnd (p, i), p.analysis.bpm, p.analysis.beatOffset, 1);
+        m.addItem (i + 1, SongKit::sectionLabel (p, i), ! bars.empty());
+    }
+    m.addSeparator();
+    m.addItem (-1, "This replaces the pads (Ctrl+Z on the Pads tab puts them back)", false);
+    SafePointer<PadRomplerEditor> safe (this);
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&samplerPage).withMinimumWidth (380), [safe, p] (int r)
+    {
+        if (safe == nullptr || r <= 0) return;
+        auto& ed = *safe;
+        ed.fillUndo.clear();
+        for (int i = 0; i < PadLayout::numPads; ++i) ed.fillUndo.push_back (ed.proc.getPad (i));
+        const auto res = SongKit::build (ed.proc, p, r - 1);
+        if (res.error.isNotEmpty())
+        {
+            ed.undoFill();                                    // anything half-built goes, the old pads come back
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Song to kit", res.error);
+            return;
+        }
+        ed.selectPad (0);
+        ed.showTab (0);
+        ed.padsPage.showStatus (res.message);
     });
 }
 
